@@ -3,16 +3,21 @@ name: Make release
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
-      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
 
 jobs:
   release-for-github:
     name: "Release for GitHub"
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repo
@@ -25,6 +30,9 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
@@ -39,8 +47,24 @@ jobs:
         run: ./gradlew assembleFdroidRelease --stacktrace
 
       - name: Get tag name
-        if: startsWith(github.ref, 'refs/tags/')
-        run: echo "VERSION_TAG=$(basename $GITHUB_REF)" >> $GITHUB_ENV
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="v$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
+          fi
+          echo "VERSION_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Validate tag against versionName
+        run: |
+          set -euo pipefail
+          version_name=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)
+          if [ "$VERSION_TAG" != "v$version_name" ]; then
+            echo "::error::Tag $VERSION_TAG does not match versionName '$version_name' in app/build.gradle.kts"
+            exit 1
+          fi
+          echo "Releasing $VERSION_TAG (versionName $version_name)"
 
       - name: Verify build output
         run: |
@@ -74,84 +98,79 @@ jobs:
           ls -lah "$FDROID_RELEASE_DIR"
 
       - name: Sign APKs
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 }}
         run: |
-          set -e
+          set -euo pipefail
           STANDARD_RELEASE_DIR="app/build/outputs/apk/standard/release"
           PLAYSTORE_RELEASE_DIR="app/build/outputs/apk/playstore/release"
           FDROID_RELEASE_DIR="app/build/outputs/apk/fdroid/release"
-          
-          echo "${{ secrets.SIGNING_KEYSTORE }}" | base64 -d > release.keystore
-          
-          # Sign standard APKs
-          APK_COUNT=$(find "$STANDARD_RELEASE_DIR" -name "app-standard-*-release-unsigned.apk" -type f | wc -l)
-          if [ "$APK_COUNT" -eq 0 ]; then
-            echo "No unsigned standard APK files found"
-            ls -lah "$STANDARD_RELEASE_DIR"
-            rm release.keystore
-            exit 1
+
+          if [ -z "$EXPECTED_CERT_SHA256" ]; then
+            echo "::warning::EXPECTED_CERT_SHA256 repository variable is not set; the owner should set it to the release certificate SHA-256"
           fi
-          
-          find "$STANDARD_RELEASE_DIR" -name "app-standard-*-release-unsigned.apk" -type f | while read -r apk; do
-            signed_apk="${apk/-unsigned/}"
-          
-            $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-              --ks release.keystore \
+
+          echo "${{ secrets.SIGNING_KEYSTORE }}" | base64 -d > "$RUNNER_TEMP/release.keystore"
+
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          [ -n "$apksigner" ] || { echo "::error::apksigner not found in $ANDROID_HOME/build-tools"; exit 1; }
+          echo "Using $apksigner"
+
+          sign_and_verify() {
+            local unsigned="$1"
+            local signed="${unsigned/-unsigned/}"
+
+            "$apksigner" sign \
+              --ks "$RUNNER_TEMP/release.keystore" \
               --ks-key-alias "${{ secrets.SIGNING_KEY_ALIAS }}" \
               --ks-pass "pass:${{ secrets.SIGNING_STORE_PASSWORD }}" \
               --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
-              --out "$signed_apk" \
-              "$apk"
-          
-            $ANDROID_HOME/build-tools/34.0.0/apksigner verify "$signed_apk"
-            rm "$apk"
+              --v1-signing-enabled true \
+              --out "$signed" \
+              "$unsigned"
+
+            local report
+            if ! report=$("$apksigner" verify --verbose --print-certs "$signed" 2>&1); then
+              echo "$report"
+              echo "::error::$signed signature verification failed"
+              exit 1
+            fi
+            echo "$report"
+
+            local digest
+            digest=$(echo "$report" | grep -m1 -oE "certificate SHA-256 digest: [0-9a-f]{64}" | awk '{print $NF}')
+            if [ -z "$digest" ]; then
+              echo "::error::Could not read signing certificate digest for $signed"
+              exit 1
+            fi
+            if [ -n "$EXPECTED_CERT_SHA256" ] && [ "$digest" != "$EXPECTED_CERT_SHA256" ]; then
+              echo "::error::$signed is not signed with the expected mpvEx release key"
+              exit 1
+            fi
+
+            # Some vendor installers require the v1 JAR signature.
+            if ! "$apksigner" verify --verbose --min-sdk-version 23 "$signed" 2>&1 | grep -q "v1 scheme (JAR signing): true"; then
+              echo "::error::$signed has no valid v1 (JAR) signature"
+              exit 1
+            fi
+
+            rm "$unsigned"
+          }
+
+          for apk in "$STANDARD_RELEASE_DIR"/app-standard-*-release-unsigned.apk; do
+            [ -f "$apk" ] || { echo "::error::No unsigned standard APK files found"; exit 1; }
+            sign_and_verify "$apk"
           done
-          
-          # Sign Play Store APK (universal only)
-          PLAYSTORE_APK="$PLAYSTORE_RELEASE_DIR/app-playstore-universal-release-unsigned.apk"
-          if [ ! -f "$PLAYSTORE_APK" ]; then
-            echo "No unsigned Play Store universal APK found"
-            ls -lah "$PLAYSTORE_RELEASE_DIR"
-            rm release.keystore
-            exit 1
-          fi
-          
-          SIGNED_PLAYSTORE_APK="${PLAYSTORE_APK/-unsigned/}"
-          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-            --ks release.keystore \
-            --ks-key-alias "${{ secrets.SIGNING_KEY_ALIAS }}" \
-            --ks-pass "pass:${{ secrets.SIGNING_STORE_PASSWORD }}" \
-            --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
-            --out "$SIGNED_PLAYSTORE_APK" \
-            "$PLAYSTORE_APK"
-          
-          $ANDROID_HOME/build-tools/34.0.0/apksigner verify "$SIGNED_PLAYSTORE_APK"
-          rm "$PLAYSTORE_APK"
-          
-          # Sign F-Droid APKs
-          APK_COUNT=$(find "$FDROID_RELEASE_DIR" -name "app-fdroid-*-release-unsigned.apk" -type f | wc -l)
-          if [ "$APK_COUNT" -eq 0 ]; then
-            echo "No unsigned F-Droid APK files found"
-            ls -lah "$FDROID_RELEASE_DIR"
-            rm release.keystore
-            exit 1
-          fi
-          
-          find "$FDROID_RELEASE_DIR" -name "app-fdroid-*-release-unsigned.apk" -type f | while read -r apk; do
-            signed_apk="${apk/-unsigned/}"
-          
-            $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-              --ks release.keystore \
-              --ks-key-alias "${{ secrets.SIGNING_KEY_ALIAS }}" \
-              --ks-pass "pass:${{ secrets.SIGNING_STORE_PASSWORD }}" \
-              --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
-              --out "$signed_apk" \
-              "$apk"
-          
-            $ANDROID_HOME/build-tools/34.0.0/apksigner verify "$signed_apk"
-            rm "$apk"
+
+          playstore_apk="$PLAYSTORE_RELEASE_DIR/app-playstore-universal-release-unsigned.apk"
+          [ -f "$playstore_apk" ] || { echo "::error::No unsigned Play Store universal APK found"; exit 1; }
+          sign_and_verify "$playstore_apk"
+
+          for apk in "$FDROID_RELEASE_DIR"/app-fdroid-*-release-unsigned.apk; do
+            [ -f "$apk" ] || { echo "::error::No unsigned F-Droid APK files found"; exit 1; }
+            sign_and_verify "$apk"
           done
-          
-          rm release.keystore
+
           echo "Standard APKs:"
           ls -lh "$STANDARD_RELEASE_DIR"/app-standard-*-release.apk
           echo "Play Store APK:"
@@ -176,6 +195,7 @@ jobs:
             checksum=$(sha256sum "$dst" | awk '{ print $1 }')
             varname="apk_${abi//-/_}_sha256"
             echo "$varname=$checksum" >> "$GITHUB_ENV"
+            echo "$checksum  $dst" > "$dst.sha256"
           done
           
           # Play Store flavor APK (universal only)
@@ -188,6 +208,7 @@ jobs:
           cp "$playstore_src" "$playstore_dst"
           playstore_checksum=$(sha256sum "$playstore_dst" | awk '{ print $1 }')
           echo "apk_playstore_sha256=$playstore_checksum" >> "$GITHUB_ENV"
+          echo "$playstore_checksum  $playstore_dst" > "$playstore_dst.sha256"
           
           # F-Droid flavor APK (only arm64-v8a, same package name)
           fdroid_src="app/build/outputs/apk/fdroid/release/app-fdroid-arm64-v8a-release.apk"
@@ -199,13 +220,15 @@ jobs:
           cp "$fdroid_src" "$fdroid_dst"
           fdroid_checksum=$(sha256sum "$fdroid_dst" | awk '{ print $1 }')
           echo "apk_fdroid_sha256=$fdroid_checksum" >> "$GITHUB_ENV"
+          echo "$fdroid_checksum  $fdroid_dst" > "$fdroid_dst.sha256"
           
-          ls -lah mpvEx-*.apk
+          ls -lah mpvEx-*.apk*
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.VERSION_TAG }}
+          target_commitish: ${{ github.sha }}
           name: mpvEx ${{ env.VERSION_TAG }}
           body: |
             ---
@@ -244,7 +267,17 @@ jobs:
             mpvEx-x86_64-${{ env.VERSION_TAG }}.apk
             mpvEx-playstore-${{ env.VERSION_TAG }}.apk
             mpvEx-fdroid-${{ env.VERSION_TAG }}.apk
+            mpvEx-*.apk.sha256
           draft: true
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish release as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${{ env.VERSION_TAG }}" --repo "${{ github.repository }}" --draft=false --latest
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"

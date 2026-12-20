@@ -3,6 +3,10 @@ name: Make Pre release
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 on:
   push:
     tags:
@@ -12,6 +16,7 @@ jobs:
   release-for-github:
     name: "Preview Release for GitHub"
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -24,6 +29,9 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
@@ -46,36 +54,69 @@ jobs:
           ls -lah "$PREVIEW_DIR"
 
       - name: Sign APKs
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 }}
         run: |
-          set -e
+          set -euo pipefail
           PREVIEW_DIR="app/build/outputs/apk/standard/preview"
-          
-          echo "${{ secrets.SIGNING_KEYSTORE }}" | base64 -d > release.keystore
-          
-          APK_COUNT=$(find "$PREVIEW_DIR" -name "app-standard-*-preview-unsigned.apk" -type f | wc -l)
-          if [ "$APK_COUNT" -eq 0 ]; then
-            echo "No unsigned preview APK files found"
-            ls -lah "$PREVIEW_DIR"
-            rm release.keystore
-            exit 1
+
+          if [ -z "$EXPECTED_CERT_SHA256" ]; then
+            echo "::warning::EXPECTED_CERT_SHA256 repository variable is not set; the owner should set it to the release certificate SHA-256"
           fi
-          
-          find "$PREVIEW_DIR" -name "app-standard-*-preview-unsigned.apk" -type f | while read -r apk; do
-            signed_apk="${apk/-unsigned/}"
-          
-            $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-              --ks release.keystore \
+
+          echo "${{ secrets.SIGNING_KEYSTORE }}" | base64 -d > "$RUNNER_TEMP/release.keystore"
+
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          [ -n "$apksigner" ] || { echo "::error::apksigner not found in $ANDROID_HOME/build-tools"; exit 1; }
+          echo "Using $apksigner"
+
+          sign_and_verify() {
+            local unsigned="$1"
+            local signed="${unsigned/-unsigned/}"
+
+            "$apksigner" sign \
+              --ks "$RUNNER_TEMP/release.keystore" \
               --ks-key-alias "${{ secrets.SIGNING_KEY_ALIAS }}" \
               --ks-pass "pass:${{ secrets.SIGNING_STORE_PASSWORD }}" \
               --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
-              --out "$signed_apk" \
-              "$apk"
-          
-            $ANDROID_HOME/build-tools/34.0.0/apksigner verify "$signed_apk"
-            rm "$apk"
+              --v1-signing-enabled true \
+              --out "$signed" \
+              "$unsigned"
+
+            local report
+            if ! report=$("$apksigner" verify --verbose --print-certs "$signed" 2>&1); then
+              echo "$report"
+              echo "::error::$signed signature verification failed"
+              exit 1
+            fi
+            echo "$report"
+
+            local digest
+            digest=$(echo "$report" | grep -m1 -oE "certificate SHA-256 digest: [0-9a-f]{64}" | awk '{print $NF}')
+            if [ -z "$digest" ]; then
+              echo "::error::Could not read signing certificate digest for $signed"
+              exit 1
+            fi
+            if [ -n "$EXPECTED_CERT_SHA256" ] && [ "$digest" != "$EXPECTED_CERT_SHA256" ]; then
+              echo "::error::$signed is not signed with the expected mpvEx release key"
+              exit 1
+            fi
+
+            if ! "$apksigner" verify --verbose --min-sdk-version 23 "$signed" 2>&1 | grep -q "v1 scheme (JAR signing): true"; then
+              echo "::error::$signed has no valid v1 (JAR) signature"
+              exit 1
+            fi
+
+            rm "$unsigned"
+          }
+
+          found=0
+          for apk in "$PREVIEW_DIR"/app-standard-*-preview-unsigned.apk; do
+            [ -f "$apk" ] || continue
+            found=1
+            sign_and_verify "$apk"
           done
-          
-          rm release.keystore
+          [ "$found" -eq 1 ] || { echo "::error::No unsigned preview APK files found"; ls -lah "$PREVIEW_DIR"; exit 1; }
           ls -lh "$PREVIEW_DIR"/app-standard-*-preview.apk
 
       - name: Copy built artifacts
@@ -119,3 +160,7 @@ jobs:
           prerelease: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"

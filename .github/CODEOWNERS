@@ -1,0 +1,6 @@
+# Every change needs the owner's review.
+* @abdulrabbt
+
+# Release pipeline and repository settings: owner only.
+/.github/ @abdulrabbt
+/app/build.gradle.kts @abdulrabbt

@@ -30,6 +30,7 @@ class ThumbnailRepository(
 ) {
   private val diskCacheDimension = 1024
   private val diskJpegQuality = 85
+  private val thumbnailSampleDimension = 256
   private val memoryCache: LruCache<String, Bitmap>
   private val diskDir: File = File(context.filesDir, "thumbnails").apply { mkdirs() }
   private val ongoingOperations = ConcurrentHashMap<String, Deferred<Bitmap?>>()
@@ -45,9 +46,6 @@ class ThumbnailRepository(
   private val folderStates = ConcurrentHashMap<String, FolderState>()
   private val folderJobs = ConcurrentHashMap<String, Job>()
   
-  // Track videos that failed with FastThumbnails and should use MediaStore
-  private val useMediaStoreForVideo = ConcurrentHashMap<String, Boolean>()
-
   private val _thumbnailReadyKeys =
     MutableSharedFlow<String>(
       extraBufferCapacity = 256,
@@ -64,6 +62,12 @@ class ThumbnailRepository(
           value: Bitmap,
         ): Int = value.byteCount / 1024
       }
+
+    val cachePrefs = context.getSharedPreferences("thumbnail_cache", Context.MODE_PRIVATE)
+    if (cachePrefs.getInt("selection_version", 0) != THUMBNAIL_SELECTION_VERSION) {
+      clearThumbnailCache()
+      cachePrefs.edit().putInt("selection_version", THUMBNAIL_SELECTION_VERSION).apply()
+    }
   }
 
   suspend fun getThumbnail(
@@ -97,24 +101,10 @@ class ThumbnailRepository(
               return@async null
             }
 
-            // Check if this video should use MediaStore
-            val videoKey = videoBaseKey(video)
-            val thumbnail = if (useMediaStoreForVideo.containsKey(videoKey)) {
-              // Use MediaStore for this video
-              android.util.Log.d("ThumbnailRepository", "Using MediaStore for ${video.displayName}")
-              generateWithMediaStore(video, diskCacheDimension)
-            } else {
-              // Try FastThumbnails first
-              val fastResult = generateWithFastThumbnails(video, diskCacheDimension)
-              if (fastResult == null) {
-                // FastThumbnails failed, mark for MediaStore and try it
-                android.util.Log.w("ThumbnailRepository", "FastThumbnails failed for ${video.displayName}, falling back to MediaStore")
-                useMediaStoreForVideo[videoKey] = true
-                generateWithMediaStore(video, diskCacheDimension)
-              } else {
-                fastResult
-              }
-            }
+            // MediaStore is Android's shared, cached representative thumbnail (the same source many
+            // gallery apps show). Prefer it; fall back to the scored frame picker when it is absent.
+            val thumbnail = generateWithMediaStore(video, diskCacheDimension)
+              ?: generateWithFastThumbnails(video, diskCacheDimension)
 
             if (thumbnail == null) {
               return@async null
@@ -171,7 +161,6 @@ class ThumbnailRepository(
     folderJobs.clear()
     folderStates.clear()
     ongoingOperations.clear()
-    useMediaStoreForVideo.clear()
 
     synchronized(memoryCache) {
       memoryCache.evictAll()
@@ -256,7 +245,7 @@ class ThumbnailRepository(
 
   private fun diskKey(video: Video): String {
     val baseKey = videoBaseKey(video)
-    return "$baseKey|disk|d$diskCacheDimension"
+    return "$baseKey|disk|d$diskCacheDimension|s$THUMBNAIL_SELECTION_VERSION"
   }
 
   private fun loadFromDisk(video: Video, targetWidthPx: Int = 0): Bitmap? {
@@ -304,21 +293,112 @@ class ThumbnailRepository(
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
   }
 
+  private class ThumbnailCandidate(
+    val timeSeconds: Double,
+    val luma: DoubleArray,
+    val histogram: FloatArray,
+    val aesthetic: Double,
+    val usable: Boolean,
+  )
+
   private suspend fun generateWithFastThumbnails(
     video: Video,
     dimension: Int,
   ): Bitmap? {
+    val path = video.path.ifBlank { video.uri.toString() }
+    val selected = runCatching { selectFastThumbnail(video, path, dimension) }.getOrNull()
+    if (selected != null) return selected
+
+    // Last resort: the previous single fixed frame.
     return runCatching {
-      val positionSec = preferredPositionSeconds(video)
-      
-      val bmp = FastThumbnails.generateAsync(
-          video.path.ifBlank { video.uri.toString() },
-          positionSec,
-          dimension,
-          useHwDec = false
-      ) ?: return@runCatching null
+      val bmp = FastThumbnails.generateAsync(path, preferredPositionSeconds(video), dimension, useHwDec = false)
+        ?: return@runCatching null
       rotateIfNeeded(video, bmp)
     }.getOrNull()
+  }
+
+  private suspend fun selectFastThumbnail(video: Video, path: String, dimension: Int): Bitmap? {
+    var candidates = sampleCandidates(path, thumbnailCandidateTimes(video.duration))
+    if (candidates.none { it.usable }) {
+      candidates = candidates + sampleCandidates(path, thumbnailFallbackTimes(video.duration))
+    }
+
+    val usable = candidates.filter { it.usable }
+    if (usable.isEmpty()) return null
+
+    val cluster = largestRepresentativeCluster(
+      histograms = usable.map { it.histogram },
+      scores = usable.map { it.aesthetic },
+    ).map { usable[it] }.sortedByDescending { it.aesthetic }
+
+    val finalists = cluster.take(3)
+    val chosen = if (finalists.size == 1) finalists.first() else pickMostStill(path, finalists, video.duration)
+    android.util.Log.d(
+      "ThumbnailRepository",
+      "Selected frame at " + "%.2f".format(chosen.timeSeconds) + "s for " + video.displayName +
+        " (aesthetic=" + "%.2f".format(chosen.aesthetic) + ")",
+    )
+
+    val bitmap = FastThumbnails.generateAsync(path, chosen.timeSeconds, dimension, useHwDec = false)
+      ?: return null
+    return rotateIfNeeded(video, bitmap)
+  }
+
+  private suspend fun sampleCandidates(path: String, times: List<Double>): List<ThumbnailCandidate> {
+    if (times.isEmpty()) return emptyList()
+    val bitmaps = FastThumbnails.generateMultipleAsync(path, times, thumbnailSampleDimension, useHwDec = false)
+    return times.mapIndexedNotNull { index, time ->
+      val bitmap = bitmaps.getOrNull(index) ?: return@mapIndexedNotNull null
+      val pixels = IntArray(bitmap.width * bitmap.height)
+      bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+      val stats = analyzeFrame(pixels, bitmap.width, bitmap.height)
+      ThumbnailCandidate(
+        timeSeconds = time,
+        luma = lumaOf(pixels),
+        histogram = colorHistogram(pixels),
+        aesthetic = aestheticScore(stats),
+        usable = isUsableFrame(stats),
+      )
+    }
+  }
+
+  private suspend fun pickMostStill(
+    path: String,
+    finalists: List<ThumbnailCandidate>,
+    durationMs: Long,
+  ): ThumbnailCandidate {
+    val durationSec = durationMs / 1000.0
+    val neighbourTimes = finalists.map { candidate ->
+      val after = candidate.timeSeconds + 0.3
+      if (after <= durationSec - 0.05) after else (candidate.timeSeconds - 0.3).coerceAtLeast(0.0)
+    }
+    val neighbours = FastThumbnails.generateMultipleAsync(path, neighbourTimes, thumbnailSampleDimension, useHwDec = false)
+    val motions = finalists.mapIndexed { index, candidate ->
+      val bitmap = neighbours.getOrNull(index) ?: return@mapIndexed null
+      val pixels = IntArray(bitmap.width * bitmap.height)
+      bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+      meanAbsLumaDifference(candidate.luma, lumaOf(pixels))
+    }
+    val known = motions.filterNotNull()
+    if (known.isEmpty()) return finalists.first()
+    val minMotion = known.min()
+    val maxMotion = known.max()
+
+    var best = finalists.first()
+    var bestScore = Double.NEGATIVE_INFINITY
+    for (i in finalists.indices) {
+      val stillness = when {
+        motions[i] == null -> 0.5
+        maxMotion - minMotion < 0.01 -> 0.5
+        else -> 1.0 - (motions[i]!! - minMotion) / (maxMotion - minMotion)
+      }
+      val score = 0.7 * finalists[i].aesthetic + 0.3 * stillness
+      if (score > bestScore) {
+        bestScore = score
+        best = finalists[i]
+      }
+    }
+    return best
   }
 
   private suspend fun generateWithMediaStore(
@@ -348,7 +428,7 @@ class ThumbnailRepository(
             null
           )
           android.util.Log.d("ThumbnailRepository", "MediaStore thumbnail generated successfully for ${video.displayName}")
-          rotateIfNeeded(video, thumbnail)
+          thumbnail
         } else {
           // Use legacy API for older versions
           android.util.Log.d("ThumbnailRepository", "Generating MediaStore thumbnail for ${video.displayName} using getThumbnail")

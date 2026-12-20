@@ -27,6 +27,13 @@ android {
 
     buildConfigField("String", "GIT_SHA", "\"${getCommitSha()}\"")
     buildConfigField("int", "GIT_COUNT", getCommitCount())
+
+    // In-app updater: reads the latest GitHub release from this repository.
+    // Override for local testing: -PupdateApiUrl=http://127.0.0.1:8765/latest.json
+    val updateApiUrl = (project.findProperty("updateApiUrl") as String?)
+      ?: "https://api.github.com/repos/abdulrabbt/mpvEx/releases/latest"
+    buildConfigField("String", "UPDATE_API_URL", "\"$updateApiUrl\"")
+    buildConfigField("boolean", "UPDATE_URL_OVERRIDDEN", "${project.hasProperty("updateApiUrl")}")
   }
 
   flavorDimensions += "distribution"
@@ -222,6 +229,8 @@ dependencies {
   implementation(libs.nanohttpd)
   implementation(libs.lazycolumnscrollbar)
   implementation(libs.reorderable)
+
+  testImplementation(libs.junit)
 }
 
 /* ---------------- Git helpers ---------------- */

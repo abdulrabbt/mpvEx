@@ -45,6 +45,30 @@ Keep the keystore and passwords backed up outside the repository. Every update m
 4. Copies the APKs to `mpvEx-<variant>-vX.Y.Z.apk`, writes matching `.sha256` files, and creates a draft release with checksum notes.
 5. Publishes the release as **Latest** once all assets are uploaded.
 
+## In-app updates
+
+Standard builds update themselves from this repository's latest published GitHub release:
+`https://api.github.com/repos/abdulrabbt/mpvEx/releases/latest`.
+
+- The release must be published (not a draft or pre-release) and marked **Latest**.
+- Its tag (`v<versionName>`) must be a newer semantic version than the installed `versionName`.
+- The updater picks `mpvEx-<abi>-v<version>.apk` for the phone's first supported ABI, falling back to
+  `mpvEx-universal-v<version>.apk`. Play Store and F-Droid APKs are never selected.
+- Before installing, it verifies the APK's `.sha256` sidecar (when present), package name,
+  versionCode (must be higher) and signing certificate (must match the installed app).
+- Standard builds check on launch at most every 6 hours when **Auto Check for Updates** is on
+  (default), and from **About → Check for updates now**.
+- Play Store and F-Droid flavors have the in-app updater disabled (`ENABLE_UPDATE_FEATURE=false`).
+
+To test against a local release without publishing, point the updater at a local JSON file:
+
+```powershell
+.\gradlew.bat :app:assembleStandardDebug -PupdateApiUrl=http://127.0.0.1:8765/latest.json
+```
+
+Serve a GitHub-release-shaped `latest.json` plus the APK and its `.sha256` file, and run
+`adb reverse tcp:8765 tcp:8765`. Debug builds run the launch check when `updateApiUrl` is overridden.
+
 ## Preview releases
 
 - Push a `vX.Y.Z-preview.N` tag to build 5 preview APKs and publish a pre-release.

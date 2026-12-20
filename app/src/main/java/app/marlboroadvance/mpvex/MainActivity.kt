@@ -1,6 +1,7 @@
 package app.marlboroadvance.mpvex
 
 import android.os.Bundle
+import android.widget.Toast
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -154,7 +155,7 @@ class MainActivity : ComponentActivity() {
     val typedBackstack = backstack as NavBackStack<Screen>
 
     val context = LocalContext.current
-    val currentVersion = BuildConfig.VERSION_NAME.replace("-dev", "")
+    val currentVersion = BuildConfig.VERSION_NAME.substringBefore("-")
 
     // Conditionally initialize update feature based on build config
     val updateViewModel: UpdateViewModel? = if (BuildConfig.ENABLE_UPDATE_FEATURE) {
@@ -165,6 +166,14 @@ class MainActivity : ComponentActivity() {
     val updateState by (updateViewModel?.updateState ?: MutableStateFlow(UpdateViewModel.UpdateState.Idle)).collectAsState()
     val isDownloading by (updateViewModel?.isDownloading ?: MutableStateFlow(false)).collectAsState()
     val downloadProgress by (updateViewModel?.downloadProgress ?: MutableStateFlow(0f)).collectAsState()
+
+    LaunchedEffect(updateState) {
+      val state = updateState
+      if (state is UpdateViewModel.UpdateState.Error) {
+        Toast.makeText(context, state.message, Toast.LENGTH_LONG).show()
+        updateViewModel?.dismissError()
+      }
+    }
 
     // Provide both LocalBackStack and the LazyList/Grid states to all screens
     CompositionLocalProvider(

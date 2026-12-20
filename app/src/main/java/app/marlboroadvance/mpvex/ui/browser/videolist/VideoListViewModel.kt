@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import app.marlboroadvance.mpvex.domain.media.model.Video
 import app.marlboroadvance.mpvex.domain.playbackstate.repository.PlaybackStateRepository
+import app.marlboroadvance.mpvex.preferences.FoldersPreferences
 import app.marlboroadvance.mpvex.repository.MediaFileRepository
 import app.marlboroadvance.mpvex.ui.browser.base.BaseBrowserViewModel
 import app.marlboroadvance.mpvex.utils.history.RecentlyPlayedOps
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -45,17 +47,18 @@ data class VideoWithPlaybackInfo(
 
 class VideoListViewModel(
   application: Application,
-  private val bucketId: String,
+  private val bucketId: String?,
 ) : BaseBrowserViewModel(application),
   KoinComponent {
   private val playbackStateRepository: PlaybackStateRepository by inject()
   private val appearancePreferences: app.marlboroadvance.mpvex.preferences.AppearancePreferences by inject()
   private val browserPreferences: app.marlboroadvance.mpvex.preferences.BrowserPreferences by inject()
   private val recentlyPlayedRepository: app.marlboroadvance.mpvex.domain.recentlyplayed.repository.RecentlyPlayedRepository by inject()
+  private val foldersPreferences: FoldersPreferences by inject()
   // Using MediaFileRepository singleton directly
 
   // Instant lookup from VideoStatCache (0ms when preloaded or in memory)
-  private val initialEntry = VideoStatCache.load(application, bucketId)
+  private val initialEntry = bucketId?.let { VideoStatCache.load(application, it) }
   private val initialVideos = initialEntry?.videos ?: emptyList()
 
   private val _videos = MutableStateFlow(initialVideos)
@@ -80,7 +83,9 @@ class VideoListViewModel(
     recentlyPlayedRepository
       .observeRecentlyPlayed(limit = 100)
       .map { recentlyPlayedList ->
-        val folderPath = _videos.value.firstOrNull()?.path?.let { File(it).parent }
+        val folderPath = bucketId?.let {
+          _videos.value.firstOrNull()?.path?.let { path -> File(path).parent }
+        }
         if (folderPath != null) {
           recentlyPlayedList.firstOrNull { entity ->
             try {
@@ -132,12 +137,23 @@ class VideoListViewModel(
         refresh()
       }
     }
+
+    // Blacklist changes do not emit MediaLibraryEvents; keep the all-videos list in sync.
+    if (bucketId == null) {
+      viewModelScope.launch(Dispatchers.IO) {
+        foldersPreferences.blacklistedFolders.changes().drop(1).collectLatest {
+          loadVideos(isBackgroundRefresh = true)
+        }
+      }
+    }
   }
 
   override fun refresh() {
     Log.d(tag, "Refreshing video list for bucket: $bucketId")
     cachedFolderLastModified = 0L // Force full stat refresh
-    VideoStatCache.invalidate(bucketId)
+    if (bucketId != null) {
+      VideoStatCache.invalidate(bucketId)
+    }
     _isLoading.value = true
     viewModelScope.launch(Dispatchers.IO) {
       triggerMediaScan()
@@ -169,20 +185,20 @@ class VideoListViewModel(
           _isLoading.value = true
         }
 
-        val folderFile = File(bucketId)
-        val currentFolderMod = if (folderFile.exists()) folderFile.lastModified() else 0L
+        val folderFile = bucketId?.let { File(it) }
+        val currentFolderMod = if (folderFile != null && folderFile.exists()) folderFile.lastModified() else 0L
         val needsMetadata = MetadataRetrieval.isVideoMetadataNeeded(browserPreferences)
         val isMissingMetadata = needsMetadata && _videos.value.any { it.width > 0 && it.fps == 0f && !it.resolution.contains("@") }
 
         // Fast stat check: if folder's filesystem lastModified hasn't changed AND metadata is already present,
         // no files were added, deleted, or renamed. Skip heavy rescan completely!
-        if (isBackgroundRefresh && currentFolderMod > 0L && (currentFolderMod == cachedFolderLastModified || VideoStatCache.isFolderStatUnchanged(bucketId, currentFolderMod)) && _videos.value.isNotEmpty() && !isMissingMetadata) {
+        if (bucketId != null && isBackgroundRefresh && currentFolderMod > 0L && (currentFolderMod == cachedFolderLastModified || VideoStatCache.isFolderStatUnchanged(bucketId, currentFolderMod)) && _videos.value.isNotEmpty() && !isMissingMetadata) {
           Log.d(tag, "Folder stat unchanged and metadata complete ($currentFolderMod), skipping rescan")
           return@launch
         }
 
         // Fast query of basic video info from MediaStore (or filesystem fallback)
-        var videoList = MediaFileRepository.getVideosInFolder(getApplication(), bucketId)
+        var videoList = queryVideos()
 
         if (!isActive) return@launch
 
@@ -205,7 +221,7 @@ class VideoListViewModel(
             triggerMediaScan()
             delay(1000)
             if (!isActive) return@launch
-            var retryVideoList = MediaFileRepository.getVideosInFolder(getApplication(), bucketId)
+            var retryVideoList = queryVideos()
             if (!isActive) return@launch
 
             if (previousVideoCount > 0 && retryVideoList.isEmpty()) {
@@ -258,8 +274,10 @@ class VideoListViewModel(
         if (!isActive) return@launch
 
         // Save updated list and folder stat directly to the JSON stat file
-        cachedFolderLastModified = currentFolderMod
-        VideoStatCache.save(getApplication(), bucketId, currentFolderMod, finalVideos)
+        if (bucketId != null) {
+          cachedFolderLastModified = currentFolderMod
+          VideoStatCache.save(getApplication(), bucketId, currentFolderMod, finalVideos)
+        }
 
         // Check if video list actually changed (including metadata fields like fps, subtitles, resolution)
         val hasChanged = _videos.value != finalVideos
@@ -299,6 +317,14 @@ class VideoListViewModel(
   fun setVideosWereDeletedOrMoved() {
     _videosWereDeletedOrMoved.value = true
   }
+
+  private suspend fun queryVideos(): List<Video> =
+    if (bucketId == null) {
+      val blacklist = foldersPreferences.blacklistedFolders.get()
+      MediaFileRepository.getAllVideos(getApplication()).filter { it.bucketId !in blacklist }
+    } else {
+      MediaFileRepository.getVideosInFolder(getApplication(), bucketId)
+    }
 
   private suspend fun loadPlaybackInfo(videos: List<Video>) {
     val videosWithInfo =
@@ -366,9 +392,9 @@ class VideoListViewModel(
   private suspend fun triggerMediaScan() = withContext(Dispatchers.IO) {
     try {
       // Trigger a targeted media scan for the specific folder
-      val folder = File(bucketId)
+      val folder = bucketId?.let { File(it) }
       
-      if (folder.exists() && folder.isDirectory) {
+      if (folder != null && folder.exists() && folder.isDirectory) {
         // Scan all video files in the folder
         val videoFiles = folder.listFiles { file ->
           file.isFile && FileTypeUtils.isVideoFile(file)
@@ -409,7 +435,7 @@ class VideoListViewModel(
   companion object {
     fun factory(
       application: Application,
-      bucketId: String,
+      bucketId: String?,
     ) = object : ViewModelProvider.Factory {
       @Suppress("UNCHECKED_CAST")
       override fun <T : ViewModel> create(modelClass: Class<T>): T = VideoListViewModel(application, bucketId) as T

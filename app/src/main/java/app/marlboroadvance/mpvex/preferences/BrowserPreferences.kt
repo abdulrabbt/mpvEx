@@ -19,6 +19,7 @@ class BrowserPreferences(
   val videoSortOrder = preferenceStore.getEnum("video_sort_order", SortOrder.Ascending)
 
   val folderViewMode = preferenceStore.getEnum("folder_view_mode", FolderViewMode.AlbumView)
+  val homeViewMode = preferenceStore.getEnum("home_view_mode", HomeViewMode.AllVideos)
 
   private val isTablet = context.resources.configuration.smallestScreenWidthDp >= 600
   val folderGridColumnsPortrait = preferenceStore.getInt("folder_grid_columns_portrait", if (isTablet) 4 else 3)
@@ -118,6 +119,14 @@ enum class FolderViewMode {
         AlbumView -> "Folder View"
         FileManager -> "Tree View"
       }
+}
+
+/**
+ * Top-level Home view options: a flat list of all videos, or the folders list.
+ */
+enum class HomeViewMode(val displayName: String) {
+  AllVideos("Videos"),
+  Folders("Folders"),
 }
 
 enum class MediaLayoutMode {

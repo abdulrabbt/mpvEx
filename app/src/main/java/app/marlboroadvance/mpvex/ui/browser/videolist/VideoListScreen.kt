@@ -10,11 +10,13 @@ import androidx.compose.animation.core.tween
 import app.marlboroadvance.mpvex.utils.media.OpenDocumentTreeContract
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -31,19 +33,24 @@ import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Title
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.ViewModule
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SearchBar
+import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
@@ -56,16 +63,25 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -76,6 +92,7 @@ import app.marlboroadvance.mpvex.preferences.AppearancePreferences
 import app.marlboroadvance.mpvex.preferences.BrowserPreferences
 import app.marlboroadvance.mpvex.preferences.FolderViewMode
 import app.marlboroadvance.mpvex.preferences.GesturePreferences
+import app.marlboroadvance.mpvex.preferences.HomeViewMode
 import app.marlboroadvance.mpvex.preferences.MediaLayoutMode
 import app.marlboroadvance.mpvex.preferences.PlayerPreferences
 import app.marlboroadvance.mpvex.preferences.SortOrder
@@ -84,9 +101,11 @@ import app.marlboroadvance.mpvex.preferences.preference.collectAsState
 import app.marlboroadvance.mpvex.presentation.Screen
 import app.marlboroadvance.mpvex.presentation.components.pullrefresh.PullRefreshBox
 import app.marlboroadvance.mpvex.BuildConfig
+import app.marlboroadvance.mpvex.ui.browser.MainScreen
 import app.marlboroadvance.mpvex.ui.browser.cards.VideoCard
 import app.marlboroadvance.mpvex.ui.browser.components.BrowserBottomBar
 import app.marlboroadvance.mpvex.ui.browser.components.BrowserTopBar
+import app.marlboroadvance.mpvex.ui.browser.components.HomeViewModeToggleButton
 import app.marlboroadvance.mpvex.ui.browser.dialogs.AddToPlaylistDialog
 import app.marlboroadvance.mpvex.ui.browser.dialogs.DeleteConfirmationDialog
 import app.marlboroadvance.mpvex.ui.browser.dialogs.FileOperationProgressDialog
@@ -106,7 +125,9 @@ import app.marlboroadvance.mpvex.utils.history.RecentlyPlayedOps
 import app.marlboroadvance.mpvex.utils.media.CopyPasteOps
 import app.marlboroadvance.mpvex.utils.media.MediaUtils
 import app.marlboroadvance.mpvex.utils.sort.SortUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import my.nanihadesuka.compose.LazyColumnScrollbar
 import my.nanihadesuka.compose.LazyVerticalGridScrollbar
@@ -118,12 +139,14 @@ import kotlin.math.roundToInt
 
 @Serializable
 data class VideoListScreen(
-  private val bucketId: String,
+  /** Folder bucket to show, or null for the all-videos view. */
+  private val bucketId: String?,
   private val folderName: String,
 ) : Screen {
-  @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+  @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
   @Composable
   override fun Content() {
+    val isAllVideos = bucketId == null
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val backstack = LocalBackStack.current
@@ -135,7 +158,7 @@ data class VideoListScreen(
     // ViewModel
     val viewModel: VideoListViewModel =
       viewModel(
-        key = "VideoListViewModel_$bucketId",
+        key = if (isAllVideos) "VideoListViewModel_all_videos" else "VideoListViewModel_$bucketId",
         factory = VideoListViewModel.factory(context.applicationContext as android.app.Application, bucketId),
       )
     val videos by viewModel.videos.collectAsState()
@@ -150,24 +173,60 @@ data class VideoListScreen(
     // Sorting
     val videoSortType by browserPreferences.videoSortType.collectAsState()
     val videoSortOrder by browserPreferences.videoSortOrder.collectAsState()
-    val sortedVideosWithInfo =
-      remember(videos, videosWithPlaybackInfo, videoSortType, videoSortOrder) {
-        if (videos.isEmpty() && videosWithPlaybackInfo.isEmpty()) {
-          emptyList()
+    // Sorting ~2.5k videos is too much work for the composition thread; keep the
+    // loading spinner animating while it runs on the default dispatcher.
+    val sortedVideosWithInfo by
+      produceState(
+        initialValue = emptyList<VideoWithPlaybackInfo>(),
+        videos,
+        videosWithPlaybackInfo,
+        videoSortType,
+        videoSortOrder,
+      ) {
+        value =
+          withContext(Dispatchers.Default) {
+            if (videos.isEmpty() && videosWithPlaybackInfo.isEmpty()) {
+              emptyList()
+            } else {
+              val infoById = videosWithPlaybackInfo.associateBy { it.video.id }
+              val baseVideos = if (videosWithPlaybackInfo.isNotEmpty()) {
+                videosWithPlaybackInfo.map { it.video }
+              } else {
+                videos
+              }
+              val sortedVideos = SortUtils.sortVideos(baseVideos, videoSortType, videoSortOrder)
+              // Maintain the playback info mapping — O(1) lookup per item
+              sortedVideos.map { video ->
+                infoById[video.id] ?: VideoWithPlaybackInfo(video)
+              }
+            }
+          }
+      }
+
+    var isSearching by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val visibleVideosWithInfo =
+      remember(sortedVideosWithInfo, isSearching, searchQuery) {
+        if (isSearching && searchQuery.isNotBlank()) {
+          val query = searchQuery.trim()
+          sortedVideosWithInfo.filter { info ->
+            info.video.displayName.contains(query, ignoreCase = true) ||
+              info.video.path.contains(query, ignoreCase = true)
+          }
         } else {
-          val infoById = videosWithPlaybackInfo.associateBy { it.video.id }
-          val baseVideos = if (videosWithPlaybackInfo.isNotEmpty()) {
-            videosWithPlaybackInfo.map { it.video }
-          } else {
-            videos
-          }
-          val sortedVideos = SortUtils.sortVideos(baseVideos, videoSortType, videoSortOrder)
-          // Maintain the playback info mapping — O(1) lookup per item
-          sortedVideos.map { video ->
-            infoById[video.id] ?: VideoWithPlaybackInfo(video)
-          }
+          sortedVideosWithInfo
         }
       }
+    val isSorting = videos.isNotEmpty() && sortedVideosWithInfo.isEmpty()
+
+    LaunchedEffect(isSearching) {
+      if (isSearching) {
+        searchFocusRequester.requestFocus()
+        keyboardController?.show()
+      }
+    }
 
     // Selection manager
     val selectionManager =
@@ -225,7 +284,12 @@ data class VideoListScreen(
     val showPrivateSpaceCompletionDialog = rememberSaveable { mutableStateOf(false) }
     val privateSpaceMovedCount = remember { mutableIntStateOf(0) }
 
-    val displayFolderName = videos.firstOrNull()?.bucketDisplayName ?: folderName
+    val displayFolderName =
+      if (isAllVideos) {
+        HomeViewMode.AllVideos.displayName
+      } else {
+        videos.firstOrNull()?.bucketDisplayName ?: folderName
+      }
 
     // FAB visibility state
     val isFabVisible = remember { mutableStateOf(true) }
@@ -245,14 +309,43 @@ data class VideoListScreen(
       }
     }
 
-    // Predictive back: Only intercept when in selection mode
-    BackHandler(enabled = selectionManager.isInSelectionMode) {
-      selectionManager.clear()
+    // All Videos is hosted inside MainScreen's Scaffold. Hide the bottom navigation
+    // while selecting so the floating selection actions stay visible.
+    LaunchedEffect(isAllVideos, selectionManager.isInSelectionMode) {
+      if (isAllVideos) {
+        MainScreen.updateBottomBarVisibility(!selectionManager.isInSelectionMode)
+        MainScreen.updateSelectionState(
+          isInSelectionMode = selectionManager.isInSelectionMode,
+          isOnlyVideosSelected = selectionManager.isInSelectionMode,
+          selectionManager = selectionManager.takeIf { selectionManager.isInSelectionMode },
+        )
+      }
+    }
+
+    DisposableEffect(isAllVideos) {
+      onDispose {
+        if (isAllVideos) {
+          MainScreen.updateSelectionState(false, false, null)
+          MainScreen.updateBottomBarVisibility(true)
+        }
+      }
+    }
+
+    // Predictive back: close search first, then clear selection as before
+    BackHandler(enabled = selectionManager.isInSelectionMode || isSearching) {
+      if (isSearching) {
+        isSearching = false
+        searchQuery = ""
+      } else {
+        selectionManager.clear()
+      }
     }
 
     // Listen for lifecycle resume events to refresh playback progress when returning from player
     DisposableEffect(lifecycleOwner) {
-      var isFirstResume = true
+      // The all-videos view can enter composition after MainScreen is already RESUMED.
+      // Only skip the initial resume when the screen is being newly shown.
+      var isFirstResume = !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
       val observer =
         LifecycleEventObserver { _, event ->
           if (event == Lifecycle.Event.ON_RESUME) {
@@ -271,49 +364,108 @@ data class VideoListScreen(
 
     Scaffold(
       topBar = {
-        BrowserTopBar(
-          title = displayFolderName,
-          isInSelectionMode = selectionManager.isInSelectionMode,
-          selectedCount = selectionManager.selectedCount,
-          totalCount = sortedVideosWithInfo.size,
-          onBackClick = {
-            if (selectionManager.isInSelectionMode) {
-              selectionManager.clear()
+        if (isSearching) {
+          SearchBar(
+            inputField = {
+              SearchBarDefaults.InputField(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                onSearch = { },
+                expanded = false,
+                onExpandedChange = { },
+                placeholder = { Text("Search all videos...") },
+                leadingIcon = {
+                  Icon(
+                    imageVector = Icons.Filled.Search,
+                    contentDescription = "Search",
+                  )
+                },
+                trailingIcon = {
+                  IconButton(
+                    onClick = {
+                      isSearching = false
+                      searchQuery = ""
+                    },
+                  ) {
+                    Icon(
+                      imageVector = Icons.Filled.Close,
+                      contentDescription = "Cancel",
+                    )
+                  }
+                },
+                modifier = Modifier.focusRequester(searchFocusRequester),
+              )
+            },
+            expanded = false,
+            onExpandedChange = { },
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(28.dp),
+            tonalElevation = 6.dp,
+          ) { }
+        } else {
+          BrowserTopBar(
+            title = displayFolderName,
+            isInSelectionMode = selectionManager.isInSelectionMode,
+            selectedCount = selectionManager.selectedCount,
+            totalCount = visibleVideosWithInfo.size,
+            onBackClick = if (isAllVideos) {
+              null
             } else {
-              backstack.removeLastOrNull()
-            }
-          },
-          onCancelSelection = { selectionManager.clear() },
-          onSortClick = { sortDialogOpen.value = true },
-          onSettingsClick = {
-            backstack.add(app.marlboroadvance.mpvex.ui.preferences.PreferencesScreen)
-          },
-          isSingleSelection = selectionManager.isSingleSelection,
-          onInfoClick = {
-            if (selectionManager.isSingleSelection) {
-              val video = selectionManager.getSelectedItems().firstOrNull()
-              if (video != null) {
-                val intent = Intent(context, app.marlboroadvance.mpvex.ui.mediainfo.MediaInfoActivity::class.java)
-                intent.action = Intent.ACTION_VIEW
-                intent.data = video.uri
-                context.startActivity(intent)
-                selectionManager.clear()
+              {
+                if (selectionManager.isInSelectionMode) {
+                  selectionManager.clear()
+                } else {
+                  backstack.removeLastOrNull()
+                }
               }
-            }
-          },
-          onShareClick = { selectionManager.shareSelected() },
-          onPlayClick = { selectionManager.playSelected() },
-          onSelectAll = { selectionManager.selectAll() },
-          onInvertSelection = { selectionManager.invertSelection() },
-          onDeselectAll = { selectionManager.clear() },
-          onAddToPlaylistClick = if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            { addToPlaylistDialogOpen.value = true }
-          } else null,
-        )
+            },
+            onCancelSelection = { selectionManager.clear() },
+            onSortClick = { sortDialogOpen.value = true },
+            onSearchClick = if (isAllVideos) {
+              { isSearching = true }
+            } else {
+              null
+            },
+            onSettingsClick = {
+              backstack.add(app.marlboroadvance.mpvex.ui.preferences.PreferencesScreen)
+            },
+            additionalActions = {
+              if (isAllVideos) {
+                HomeViewModeToggleButton(
+                  currentMode = HomeViewMode.AllVideos,
+                  onModeChange = { browserPreferences.homeViewMode.set(it) },
+                )
+              }
+            },
+            isSingleSelection = selectionManager.isSingleSelection,
+            onInfoClick = {
+              if (selectionManager.isSingleSelection) {
+                val video = selectionManager.getSelectedItems().firstOrNull()
+                if (video != null) {
+                  val intent = Intent(context, app.marlboroadvance.mpvex.ui.mediainfo.MediaInfoActivity::class.java)
+                  intent.action = Intent.ACTION_VIEW
+                  intent.data = video.uri
+                  context.startActivity(intent)
+                  selectionManager.clear()
+                }
+              }
+            },
+            onShareClick = { selectionManager.shareSelected() },
+            onPlayClick = { selectionManager.playSelected(if (isAllVideos) "all_videos" else null) },
+            onSelectAll = { selectionManager.selectAll() },
+            onInvertSelection = { selectionManager.invertSelection() },
+            onDeselectAll = { selectionManager.clear() },
+            onAddToPlaylistClick = if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
+              { addToPlaylistDialogOpen.value = true }
+            } else null,
+          )
+        }
       },
       floatingActionButton = {
         val navigationBarHeight = app.marlboroadvance.mpvex.ui.browser.LocalNavigationBarHeight.current
-        if (sortedVideosWithInfo.isNotEmpty()) {
+        if (visibleVideosWithInfo.isNotEmpty()) {
           TooltipBox(
             positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
             tooltip = { PlainTooltip { Text("Play recently played or first video") } },
@@ -329,16 +481,29 @@ data class VideoListScreen(
                 ),
               onClick = {
                 coroutineScope.launch {
-                  val folderPath = sortedVideosWithInfo.firstOrNull()?.video?.path?.let { File(it).parent } ?: ""
-                  val recentlyPlayedVideos = RecentlyPlayedOps.getRecentlyPlayed(limit = 100)
-                  val lastPlayedInFolder = recentlyPlayedVideos.firstOrNull {
-                    File(it.filePath).parent == folderPath
-                  }
-
-                  if (lastPlayedInFolder != null) {
-                    MediaUtils.playFile(lastPlayedInFolder.filePath, context, "recently_played_button")
+                  if (isAllVideos) {
+                    val lastPlayed = RecentlyPlayedOps.getRecentlyPlayed(limit = 1).firstOrNull()
+                    val lastPlayedInView =
+                      lastPlayed?.filePath?.let { path ->
+                        visibleVideosWithInfo.firstOrNull { it.video.path == path }?.video
+                      }
+                    MediaUtils.playFile(
+                      lastPlayedInView ?: visibleVideosWithInfo.first().video,
+                      context,
+                      "all_videos",
+                    )
                   } else {
-                    MediaUtils.playFile(sortedVideosWithInfo.first().video, context, "first_video_button")
+                    val folderPath = sortedVideosWithInfo.firstOrNull()?.video?.path?.let { File(it).parent } ?: ""
+                    val recentlyPlayedVideos = RecentlyPlayedOps.getRecentlyPlayed(limit = 100)
+                    val lastPlayedInFolder = recentlyPlayedVideos.firstOrNull {
+                      File(it.filePath).parent == folderPath
+                    }
+
+                    if (lastPlayedInFolder != null) {
+                      MediaUtils.playFile(lastPlayedInFolder.filePath, context, "recently_played_button")
+                    } else {
+                      MediaUtils.playFile(sortedVideosWithInfo.first().video, context, "first_video_button")
+                    }
                   }
                 }
               },
@@ -353,8 +518,8 @@ data class VideoListScreen(
       
       Box(modifier = Modifier.fillMaxSize()) {
         VideoListContent(
-          folderId = bucketId,
-          videosWithInfo = sortedVideosWithInfo,
+          folderId = bucketId ?: "all_videos",
+          videosWithInfo = visibleVideosWithInfo,
           isLoading = isLoading,
           hasCompletedInitialLoad = hasCompletedInitialLoad,
           isRefreshing = isRefreshing,
@@ -370,13 +535,17 @@ data class VideoListScreen(
               // Always use MediaUtils.playFile which lets PlayerActivity auto-generate playlist
               // This avoids TransactionTooLargeException from passing large playlists
               // PlayerActivity will auto-generate playlist from folder if playlistMode is enabled
-              MediaUtils.playFile(video, context, "video_list")
+              MediaUtils.playFile(video, context, if (isAllVideos) "all_videos" else "video_list")
             }
           },
-          onVideoLongClick = { video -> selectionManager.toggle(video) },
+          onVideoLongClick = { video -> if (!isSearching) selectionManager.toggle(video) },
           isFabVisible = isFabVisible,
           modifier = Modifier.padding(padding),
           showFloatingBottomBar = showFloatingBottomBar,
+          isSorting = isSorting,
+          selectionDisabled = isSearching,
+          emptyTitle = if (isSearching) "No results found" else if (isAllVideos) "No videos found" else "No videos in this folder",
+          emptyMessage = if (isSearching) "Try a different search." else if (isAllVideos) "Videos on your device will appear here" else "Videos you add to this folder will appear here",
         )
         
         // Floating Material 3 Button Group overlay with animation
@@ -428,6 +597,7 @@ data class VideoListScreen(
         onSortTypeChange = { browserPreferences.videoSortType.set(it) },
         onSortOrderChange = { browserPreferences.videoSortOrder.set(it) },
         onRefresh = { viewModel.refresh() },
+        showFolderOptions = !isAllVideos,
       )
 
       // Delete Dialog
@@ -461,8 +631,12 @@ data class VideoListScreen(
       FolderPickerDialog(
         isOpen = folderPickerOpen.value,
         currentPath =
-          videos.firstOrNull()?.let { File(it.path).parent }
-            ?: Environment.getExternalStorageDirectory().absolutePath,
+          if (isAllVideos) {
+            Environment.getExternalStorageDirectory().absolutePath
+          } else {
+            videos.firstOrNull()?.let { File(it.path).parent }
+              ?: Environment.getExternalStorageDirectory().absolutePath
+          },
         onDismiss = { folderPickerOpen.value = false },
         onFolderSelected = { destinationPath ->
           folderPickerOpen.value = false
@@ -576,6 +750,10 @@ private fun VideoListContent(
   isFabVisible: androidx.compose.runtime.MutableState<Boolean>,
   modifier: Modifier = Modifier,
   showFloatingBottomBar: Boolean = false,
+  isSorting: Boolean = false,
+  emptyTitle: String = "No videos in this folder",
+  emptyMessage: String = "Videos you add to this folder will appear here",
+  selectionDisabled: Boolean = false,
 ) {
   val thumbnailRepository = koinInject<ThumbnailRepository>()
   val gesturePreferences = koinInject<GesturePreferences>()
@@ -610,7 +788,7 @@ private fun VideoListContent(
     }
   }
 
-  val showLoading = isLoading && videosWithInfo.isEmpty()
+  val showLoading = (isLoading || isSorting) && videosWithInfo.isEmpty()
   val showEmpty = videosWithInfo.isEmpty() && !isLoading && (hasCompletedInitialLoad || videosWereDeletedOrMoved)
 
   when {
@@ -621,10 +799,7 @@ private fun VideoListContent(
           .padding(bottom = 80.dp), // Account for bottom navigation bar
         contentAlignment = Alignment.Center,
       ) {
-        CircularProgressIndicator(
-          modifier = Modifier.size(48.dp),
-          color = MaterialTheme.colorScheme.primary,
-        )
+        FrameDrivenSpinner()
       }
     }
 
@@ -635,8 +810,8 @@ private fun VideoListContent(
       ) {
         EmptyState(
           icon = Icons.Filled.VideoLibrary,
-          title = "No videos in this folder",
-          message = "Videos you add to this folder will appear here",
+          title = emptyTitle,
+          message = emptyMessage,
         )
       }
     }
@@ -774,7 +949,7 @@ private fun VideoListContent(
                 isWatched = videoWithInfo.isWatched,
                 onClick = { onVideoClick(videoWithInfo.video) },
                 onLongClick = { onVideoLongClick(videoWithInfo.video) },
-                onThumbClick = if (tapThumbnailToSelect) {
+                onThumbClick = if (tapThumbnailToSelect && !selectionDisabled) {
                   { onVideoLongClick(videoWithInfo.video) }
                 } else {
                   { onVideoClick(videoWithInfo.video) }
@@ -826,7 +1001,7 @@ private fun VideoListContent(
                   isWatched = videoWithInfo.isWatched,
                   onClick = { onVideoClick(videoWithInfo.video) },
                   onLongClick = { onVideoLongClick(videoWithInfo.video) },
-                  onThumbClick = if (tapThumbnailToSelect) {
+                  onThumbClick = if (tapThumbnailToSelect && !selectionDisabled) {
                     { onVideoLongClick(videoWithInfo.video) }
                   } else {
                     { onVideoClick(videoWithInfo.video) }
@@ -845,6 +1020,37 @@ private fun VideoListContent(
     }
   }
 
+/**
+ * A looping loading spinner driven by frame time rather than [androidx.compose.animation.core.InfiniteTransition].
+ * It keeps rotating even when the system animator duration scale is 0.
+ */
+@Composable
+private fun FrameDrivenSpinner(modifier: Modifier = Modifier) {
+  var angle by remember { mutableFloatStateOf(-90f) }
+  val spinnerColor = MaterialTheme.colorScheme.primary
+  LaunchedEffect(Unit) {
+    var previousFrameNanos = 0L
+    while (true) {
+      withFrameNanos { frameNanos ->
+        if (previousFrameNanos != 0L) {
+          val elapsedMillis = (frameNanos - previousFrameNanos) / 1_000_000f
+          angle = (angle + elapsedMillis * 360f / 1000f) % 360f
+        }
+        previousFrameNanos = frameNanos
+      }
+    }
+  }
+  Canvas(modifier = modifier.size(48.dp)) {
+    drawArc(
+      color = spinnerColor,
+      startAngle = angle,
+      sweepAngle = 270f,
+      useCenter = false,
+      style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
+    )
+  }
+}
+
 @Composable
 private fun VideoSortDialog(
   isOpen: Boolean,
@@ -854,6 +1060,7 @@ private fun VideoSortDialog(
   onSortTypeChange: (VideoSortType) -> Unit,
   onSortOrderChange: (SortOrder) -> Unit,
   onRefresh: () -> Unit = {},
+  showFolderOptions: Boolean = true,
 ) {
   val browserPreferences = koinInject<BrowserPreferences>()
   val videoGridColumnsPortrait by browserPreferences.videoGridColumnsPortrait.collectAsState()
@@ -878,7 +1085,7 @@ private fun VideoSortDialog(
   val mediaLayoutMode by browserPreferences.mediaLayoutMode.collectAsState()
   val folderViewMode by browserPreferences.folderViewMode.collectAsState()
 
-  val folderGridColumnSelector = if (mediaLayoutMode == MediaLayoutMode.GRID) {
+  val folderGridColumnSelector = if (showFolderOptions && mediaLayoutMode == MediaLayoutMode.GRID) {
     GridColumnSelector(
       label = "Folder Grid Columns (${if (isLandscape) "Landscape" else "Portrait"})",
       currentValue = folderGridColumns,
@@ -939,19 +1146,24 @@ private fun VideoSortDialog(
         else -> Pair("Asc", "Desc")
       }
     },
-    viewModeSelector = ViewModeSelector(
-      label = "View Mode",
-      firstOptionLabel = "Folder",
-      secondOptionLabel = "Tree",
-      firstOptionIcon = Icons.Filled.ViewModule,
-      secondOptionIcon = Icons.Filled.AccountTree,
-      isFirstOptionSelected = folderViewMode == FolderViewMode.AlbumView,
-      onViewModeChange = { isFirstOption ->
-        browserPreferences.folderViewMode.set(
-          if (isFirstOption) FolderViewMode.AlbumView else FolderViewMode.FileManager,
+    viewModeSelector =
+      if (showFolderOptions) {
+        ViewModeSelector(
+          label = "View Mode",
+          firstOptionLabel = "Folder",
+          secondOptionLabel = "Tree",
+          firstOptionIcon = Icons.Filled.ViewModule,
+          secondOptionIcon = Icons.Filled.AccountTree,
+          isFirstOptionSelected = folderViewMode == FolderViewMode.AlbumView,
+          onViewModeChange = { isFirstOption ->
+            browserPreferences.folderViewMode.set(
+              if (isFirstOption) FolderViewMode.AlbumView else FolderViewMode.FileManager,
+            )
+          },
         )
+      } else {
+        null
       },
-    ),
     layoutModeSelector = ViewModeSelector(
       label = "Layout",
       firstOptionLabel = "List",

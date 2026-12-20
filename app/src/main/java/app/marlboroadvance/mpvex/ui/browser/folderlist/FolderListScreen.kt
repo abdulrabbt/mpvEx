@@ -75,7 +75,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -89,6 +88,7 @@ import app.marlboroadvance.mpvex.preferences.FolderSortType
 import app.marlboroadvance.mpvex.preferences.FolderViewMode
 import app.marlboroadvance.mpvex.preferences.FoldersPreferences
 import app.marlboroadvance.mpvex.preferences.GesturePreferences
+import app.marlboroadvance.mpvex.preferences.HomeViewMode
 import app.marlboroadvance.mpvex.preferences.MediaLayoutMode
 import app.marlboroadvance.mpvex.preferences.SortOrder
 import app.marlboroadvance.mpvex.preferences.preference.collectAsState
@@ -98,6 +98,7 @@ import app.marlboroadvance.mpvex.ui.browser.LocalNavigationBarHeight
 import app.marlboroadvance.mpvex.ui.browser.cards.FolderCard
 import app.marlboroadvance.mpvex.ui.browser.cards.VideoCard
 import app.marlboroadvance.mpvex.ui.browser.components.BrowserTopBar
+import app.marlboroadvance.mpvex.ui.browser.components.HomeViewModeToggleButton
 import app.marlboroadvance.mpvex.ui.browser.dialogs.DeleteConfirmationDialog
 import app.marlboroadvance.mpvex.ui.browser.dialogs.GridColumnSelector
 import app.marlboroadvance.mpvex.ui.browser.dialogs.SortDialog
@@ -110,6 +111,7 @@ import app.marlboroadvance.mpvex.ui.browser.sheets.PlayLinkSheet
 import app.marlboroadvance.mpvex.ui.browser.states.EmptyState
 import app.marlboroadvance.mpvex.ui.browser.states.LoadingState
 import app.marlboroadvance.mpvex.ui.browser.states.PermissionDeniedState
+import app.marlboroadvance.mpvex.ui.browser.videolist.VideoListScreen
 import app.marlboroadvance.mpvex.ui.utils.LocalBackStack
 import app.marlboroadvance.mpvex.utils.history.RecentlyPlayedOps
 import app.marlboroadvance.mpvex.utils.media.MediaUtils
@@ -132,10 +134,46 @@ object FolderListScreen : Screen {
   override fun Content() {
     val browserPreferences = koinInject<BrowserPreferences>()
     val folderViewMode by browserPreferences.folderViewMode.collectAsState()
+    val homeViewMode by browserPreferences.homeViewMode.collectAsState()
 
-    when (folderViewMode) {
-      FolderViewMode.FileManager -> FileSystemBrowserRootScreen.Content()
-      FolderViewMode.AlbumView -> MediaStoreFolderListContent()
+    if (homeViewMode == HomeViewMode.AllVideos) {
+      AllVideosHomeContent()
+    } else {
+      when (folderViewMode) {
+        FolderViewMode.FileManager -> FileSystemBrowserRootScreen.Content()
+        FolderViewMode.AlbumView -> MediaStoreFolderListContent()
+      }
+    }
+  }
+
+  /** All Videos is a sibling of the folder views, inside the same Home tab. */
+  @OptIn(ExperimentalPermissionsApi::class)
+  @Composable
+  private fun AllVideosHomeContent() {
+    val permissionState = PermissionUtils.handleStoragePermission(onPermissionGranted = {})
+    var wasGranted by remember {
+      mutableStateOf(permissionState.status is PermissionStatus.Granted)
+    }
+    LaunchedEffect(permissionState.status) {
+      app.marlboroadvance.mpvex.ui.browser.MainScreen.updatePermissionState(
+        isDenied = permissionState.status is PermissionStatus.Denied,
+      )
+      val isGranted = permissionState.status is PermissionStatus.Granted
+      // A previously created all-videos ViewModel survives a permission denial.
+      // Tell it to reload after access is granted again.
+      if (isGranted && !wasGranted) {
+        app.marlboroadvance.mpvex.utils.media.MediaLibraryEvents.notifyChanged()
+      }
+      wasGranted = isGranted
+    }
+
+    when (permissionState.status) {
+      PermissionStatus.Granted -> {
+        VideoListScreen(bucketId = null, folderName = HomeViewMode.AllVideos.displayName).Content()
+      }
+      is PermissionStatus.Denied -> {
+        PermissionDeniedState(onRequestPermission = { permissionState.launchPermissionRequest() })
+      }
     }
   }
 
@@ -366,7 +404,7 @@ object FolderListScreen : Screen {
           }
         } else {
           BrowserTopBar(
-            title = stringResource(app.marlboroadvance.mpvex.R.string.app_name),
+            title = HomeViewMode.Folders.displayName,
             isInSelectionMode = selectionManager.isInSelectionMode,
             selectedCount = selectionManager.selectedCount,
             totalCount = videoFolders.size,
@@ -376,6 +414,12 @@ object FolderListScreen : Screen {
             onSearchClick = { isSearching = !isSearching },
             onSettingsClick = {
               backstack.add(app.marlboroadvance.mpvex.ui.preferences.PreferencesScreen)
+            },
+            additionalActions = {
+              HomeViewModeToggleButton(
+                currentMode = HomeViewMode.Folders,
+                onModeChange = { browserPreferences.homeViewMode.set(it) },
+              )
             },
             onDeleteClick = { deleteDialogOpen.value = true },
             onRenameClick = null,

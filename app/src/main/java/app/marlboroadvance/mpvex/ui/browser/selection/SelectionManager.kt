@@ -142,7 +142,7 @@ class SelectionManager<T, ID>(
   /**
    * Play selected items as a playlist (only for videos)
    */
-  fun playSelected() {
+  fun playSelected(launchSource: String? = null) {
     val selected = getSelectedItems()
     if (selected.isEmpty() || selected.first() !is Video) return
 
@@ -151,7 +151,7 @@ class SelectionManager<T, ID>(
 
     if (videos.size == 1) {
       // Single video - play normally
-      MediaUtils.playFile(videos.first(), context)
+      MediaUtils.playFile(videos.first(), context, launchSource)
     } else {
       // Multiple videos - play as playlist
       val intent = Intent(Intent.ACTION_VIEW, videos.first().uri)

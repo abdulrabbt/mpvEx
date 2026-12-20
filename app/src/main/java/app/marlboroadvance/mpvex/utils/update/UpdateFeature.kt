@@ -1,8 +1,15 @@
 package app.marlboroadvance.mpvex.utils.update
+
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -49,6 +57,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -58,198 +67,285 @@ import java.util.TimeZone
 @Serializable
 data class Release(
     @SerialName("tag_name") val tagName: String,
-    @SerialName("name") val name: String,
-    @SerialName("body") val body: String,
-    @SerialName("published_at") val publishedAt: String,
-    @SerialName("assets") val assets: List<Asset>
+    @SerialName("name") val name: String = "",
+    @SerialName("body") val body: String = "",
+    @SerialName("published_at") val publishedAt: String = "",
+    @SerialName("assets") val assets: List<Asset> = emptyList(),
+    @SerialName("html_url") val htmlUrl: String = "",
+    val draft: Boolean = false,
+    val prerelease: Boolean = false,
 )
 
 @Serializable
 data class Asset(
     @SerialName("browser_download_url") val downloadUrl: String,
-    @SerialName("name") val name: String,
-    @SerialName("size") val size: Long,
-    @SerialName("content_type") val contentType: String
+    val name: String,
+    val size: Long = 0,
+    @SerialName("content_type") val contentType: String = "",
 )
+
+private const val PREFS_NAME = "mpvEx_prefs"
+private const val KEY_IGNORED_VERSION = "ignored_version"
+private const val KEY_LAST_CHECK = "last_update_check"
+private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
+private const val UPDATE_CACHE_DIR = "updates"
+
+private val standardApkName = Regex("""^mpvEx-(arm64-v8a|armeabi-v7a|x86_64|x86|universal)-v.+\.apk$""")
+
+/** True when the release version is newer than the installed version (numeric major.minor.patch comparison). */
+internal fun isNewerVersion(remote: String, current: String): Boolean {
+    val remoteParts = versionParts(remote) ?: return false
+    val currentParts = versionParts(current) ?: return false
+    for (i in 0 until maxOf(remoteParts.size, currentParts.size)) {
+        val r = remoteParts.getOrElse(i) { 0 }
+        val c = currentParts.getOrElse(i) { 0 }
+        if (r != c) return r > c
+    }
+    return false
+}
+
+private fun versionParts(version: String): List<Int>? {
+    val core = version.trim().removePrefix("v").substringBefore("-").substringBefore("+")
+    if (core.isEmpty()) return null
+    return core.split(".").map { it.toIntOrNull() ?: return null }
+}
+
+/**
+ * Picks the standard-flavor APK for this phone: the first matching ABI from [supportedAbis],
+ * then the universal APK. Play Store / F-Droid APKs are never selected.
+ */
+internal fun selectBestApkAsset(assets: List<Asset>, supportedAbis: List<String>): Asset? {
+    val candidates = assets.filter { standardApkName.matches(it.name) }
+    for (abi in supportedAbis) {
+        candidates.firstOrNull { it.name.startsWith("mpvEx-" + abi + "-") }?.let { return it }
+    }
+    return candidates.firstOrNull { it.name.startsWith("mpvEx-universal-") }
+}
+
+/** First 64 hex chars of a sha256sum line ("hash  file.apk"). */
+internal fun parseSha256(text: String): String? =
+    Regex("""\b([0-9a-fA-F]{64})\b""").find(text)?.groupValues?.get(1)?.lowercase()
+
+/** Keeps the user-facing "What's new" part of the release body; drops download notes and checksum tables. */
+internal fun cleanReleaseNotes(body: String): String {
+    val kept = ArrayList<String>()
+    for (raw in body.lines()) {
+        val line = raw.trim()
+        if (line == "---") break
+        if (line.startsWith("## ")) {
+            if (line != "## What's new") break
+            continue
+        }
+        kept += line
+    }
+    return kept
+        .map { it.replace("**", "").replace(Regex("""\[([^\]]+)]\([^)]+\)"""), "\$1") }
+        .map { if (it.startsWith("- ")) "• " + it.removePrefix("- ") else it }
+        .filter { it.isNotBlank() }
+        .joinToString("\n")
+        .take(1200)
+        .trim()
+}
+
+private fun sha256(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+}
 
 // --- Domain Manager ---
 
 class UpdateManager(
-    private val context: Context
+    private val context: Context,
 ) {
     private val client = OkHttpClient()
     private val json = Json { ignoreUnknownKeys = true }
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     suspend fun checkForUpdate(forceShow: Boolean = false): Release? {
-        // Return null immediately if update feature is disabled (F-Droid flavor)
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return null
-        }
-        
-        val release = getLatestRelease("https://api.github.com/repos/marlboro-advance/mpvEx/releases/latest")
-        val currentVersion = BuildConfig.VERSION_NAME.replace("-dev", "")
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return null
+
+        val release = getLatestRelease(BuildConfig.UPDATE_API_URL)
+        if (release.draft || release.prerelease) return null
+
         val remoteVersion = release.tagName.removePrefix("v")
-        val prefs = context.getSharedPreferences("mpvEx_prefs", Context.MODE_PRIVATE)
-        val ignoredVersion = prefs.getString("ignored_version", null)
+        val currentVersion = BuildConfig.VERSION_NAME.substringBefore("-")
+        if (!isNewerVersion(remoteVersion, currentVersion)) return null
 
-        // If this version was ignored, don't show it unless forced (manual check)
-        if (!forceShow && ignoredVersion == remoteVersion) {
-            return null
-        }
+        val ignoredVersion = prefs.getString(KEY_IGNORED_VERSION, null)
+        if (!forceShow && ignoredVersion == remoteVersion) return null
 
-        return if (isNewerVersion(remoteVersion, currentVersion)) {
-            release
-        } else {
-            null
-        }
+        return release
     }
 
     fun ignoreVersion(version: String) {
-        // No-op if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return
-        }
-        
-        val prefs = context.getSharedPreferences("mpvEx_prefs", Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString("ignored_version", version)
-            .apply()
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return
+        prefs.edit().putString(KEY_IGNORED_VERSION, version).apply()
     }
 
     private suspend fun getLatestRelease(url: String): Release = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url(url).build()
-        val response = client.newCall(request).execute()
-        if (!response.isSuccessful) throw IOException("Unexpected code $response")
-
-        val responseBody = response.body.string()
-        if (responseBody.isEmpty()) throw IOException("Empty body")
-        json.decodeFromString<Release>(responseBody)
-    }
-
-    private fun isNewerVersion(remote: String, current: String): Boolean {
-        val rParts = remote.split(".").map { it.toIntOrNull() ?: 0 }
-        val cParts = current.split(".").map { it.toIntOrNull() ?: 0 }
-        
-        for (i in 0 until maxOf(rParts.size, cParts.size)) {
-            val r = rParts.getOrElse(i) { 0 }
-            val c = cParts.getOrElse(i) { 0 }
-            if (r > c) return true
-            if (r < c) return false
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/vnd.github+json")
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("GitHub returned HTTP " + response.code)
+            val body = response.body.string()
+            if (body.isEmpty()) throw IOException("Empty response from GitHub")
+            json.decodeFromString<Release>(body)
         }
-        return false
     }
 
     fun downloadUpdate(release: Release): Flow<Float> {
-        // Return completed flow immediately if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return flowOf(100f)
-        }
-        
-        val asset = selectBestApkAsset(release.assets)
-            ?: throw Exception("No compatible APK asset found")
-        
-        val destination = File(context.externalCacheDir, asset.name)
-        return downloadApk(asset.downloadUrl, destination)
-    }
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return flowOf(100f)
 
-    private fun selectBestApkAsset(assets: List<Asset>): Asset? {
-        val deviceArch = getDeviceArchitecture()
-        
-        // First, try to find architecture-specific APK
-        val archSpecificApk = assets.firstOrNull { asset ->
-            asset.name.endsWith(".apk") && asset.name.contains(deviceArch, ignoreCase = true)
-        }
-        
-        if (archSpecificApk != null) {
-            return archSpecificApk
-        }
-        
-        // Fallback to universal APK
-        val universalApk = assets.firstOrNull { asset ->
-            asset.name.endsWith(".apk") && asset.name.contains("universal", ignoreCase = true)
-        }
-        
-        if (universalApk != null) {
-            return universalApk
-        }
-        
-        // Last resort: any APK
-        return assets.firstOrNull { it.name.endsWith(".apk") }
-    }
+        val asset = selectBestApkAsset(release.assets, Build.SUPPORTED_ABIS.toList())
+            ?: throw IOException("No compatible APK asset found")
+        val destination = File(updateDirectory(), asset.name)
 
-    private fun getDeviceArchitecture(): String {
-        // Get the primary ABI (Application Binary Interface)
-        val primaryAbi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            Build.SUPPORTED_ABIS[0]
-        } else {
-            @Suppress("DEPRECATION")
-            Build.CPU_ABI
-        }
-        
-        // Map Android ABI names to your APK naming convention
-        return when (primaryAbi) {
-            "arm64-v8a" -> "arm64-v8a"
-            "armeabi-v7a" -> "armeabi-v7a"
-            "x86" -> "x86"
-            "x86_64" -> "x86_64"
-            else -> "universal" // Fallback for unknown architectures
-        }
-    }
+        return flow {
+            val request = Request.Builder().url(asset.downloadUrl).build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Download failed (HTTP " + response.code + ")")
 
-    private fun downloadApk(url: String, destination: File): Flow<Float> = flow {
-        val request = Request.Builder().url(url).build()
-        val response = client.newCall(request).execute()
-        if (!response.isSuccessful) throw IOException("Unexpected code $response")
-
-        val body = response.body
-        val contentLength = body.contentLength()
-        val inputStream = body.byteStream()
-        val outputStream = FileOutputStream(destination)
-
-        try {
-            val buffer = ByteArray(8 * 1024)
-            var bytesRead: Int
-            var totalBytesRead: Long = 0
-
-            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                outputStream.write(buffer, 0, bytesRead)
-                totalBytesRead += bytesRead
-                val progress = if (contentLength > 0) {
-                    (totalBytesRead.toFloat() / contentLength.toFloat()) * 100
-                } else {
-                    -1f 
+                val body = response.body
+                val contentLength = body.contentLength()
+                body.byteStream().use { input ->
+                    FileOutputStream(destination).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var totalRead = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            totalRead += read
+                            val progress = if (contentLength > 0) {
+                                totalRead.toFloat() / contentLength.toFloat() * 100f
+                            } else {
+                                0f
+                            }
+                            emit(progress)
+                        }
+                    }
                 }
-                emit(progress)
             }
-            outputStream.flush()
-            emit(100f) 
-        } finally {
-            inputStream.close()
-            outputStream.close()
+
+            if (asset.size > 0 && destination.length() != asset.size) {
+                destination.delete()
+                throw IOException("The download is incomplete. Please try again.")
+            }
+
+            verifyChecksum(release, asset, destination)
+            verifyApk(destination)
+            emit(100f)
+        }.flowOn(Dispatchers.IO)
+    }
+
+    private fun verifyChecksum(release: Release, asset: Asset, apk: File) {
+        val checksumAsset = release.assets.firstOrNull { it.name == asset.name + ".sha256" } ?: return
+        val checksumText = client.newCall(Request.Builder().url(checksumAsset.downloadUrl).build()).execute().use { response ->
+            if (response.isSuccessful) response.body.string() else null
         }
-    }.flowOn(Dispatchers.IO)
-    
+        val expected = checksumText?.let(::parseSha256)
+            ?: run {
+                apk.delete()
+                throw IOException("Couldn't verify the download")
+            }
+        if (sha256(apk) != expected) {
+            apk.delete()
+            throw IOException("The download is damaged. Please try again.")
+        }
+    }
+
+    private fun verifyApk(apk: File) {
+        val installed = packageInfo(context.packageName)
+        val archive = archiveInfo(apk)
+        if (archive == null) {
+            apk.delete()
+            throw IOException("The downloaded file isn't a valid app")
+        }
+        if (archive.packageName != context.packageName) {
+            apk.delete()
+            throw IOException("This update is for a different app")
+        }
+        if (installed == null || versionCode(archive) <= versionCode(installed)) {
+            apk.delete()
+            throw IOException("This version is already installed")
+        }
+        val currentSignatures = signatures(installed)
+        if (currentSignatures.isEmpty() || currentSignatures != signatures(archive)) {
+            apk.delete()
+            throw IOException("This update isn't signed with the same key. It was not installed.")
+        }
+    }
+
     fun getApkFile(release: Release): File? {
-        // Return null if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return null
-        }
-        
-        val asset = selectBestApkAsset(release.assets) ?: return null
-        val file = File(context.externalCacheDir, asset.name)
-        return if (file.exists()) file else null
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return null
+        val asset = selectBestApkAsset(release.assets, Build.SUPPORTED_ABIS.toList()) ?: return null
+        val file = File(updateDirectory(), asset.name)
+        return file.takeIf { it.isFile && (asset.size <= 0 || it.length() == asset.size) }
     }
 
     fun clearCache() {
-        // No-op if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return
-        }
-        
-         context.externalCacheDir?.listFiles()?.forEach { 
-             if (it.name.endsWith(".apk")) it.delete()
-         }
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return
+        File(context.cacheDir, UPDATE_CACHE_DIR).listFiles()?.forEach { it.delete() }
     }
+
+    private fun updateDirectory(): File = File(context.cacheDir, UPDATE_CACHE_DIR).apply { mkdirs() }
+
+    @Suppress("DEPRECATION")
+    private fun packageInfo(pkg: String): PackageInfo? = runCatching {
+        val flags = if (Build.VERSION.SDK_INT >= 28) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            context.packageManager.getPackageInfo(pkg, flags)
+        }
+    }.getOrNull()
+
+    @Suppress("DEPRECATION")
+    private fun archiveInfo(apk: File): PackageInfo? {
+        val flags = if (Build.VERSION.SDK_INT >= 28) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        return if (Build.VERSION.SDK_INT >= 33) {
+            context.packageManager.getPackageArchiveInfo(apk.path, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            context.packageManager.getPackageArchiveInfo(apk.path, flags)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun signatures(packageInfo: PackageInfo?): Set<String> {
+        packageInfo ?: return emptySet()
+        val signers = if (Build.VERSION.SDK_INT >= 28) {
+            packageInfo.signingInfo?.apkContentsSigners
+        } else {
+            packageInfo.signatures
+        }
+        return signers.orEmpty().map { signature ->
+            MessageDigest.getInstance("SHA-256")
+                .digest(signature.toByteArray())
+                .joinToString("") { byte -> "%02x".format(byte) }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionCode(packageInfo: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= 28) packageInfo.longVersionCode else packageInfo.versionCode.toLong()
 }
 
 // --- ViewModel ---
@@ -257,38 +353,41 @@ class UpdateManager(
 class UpdateViewModel(application: Application) : AndroidViewModel(application) {
 
     private val updateManager = UpdateManager(application)
+    private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val isDebuggable = (application.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
-    private val _downloadProgress = MutableStateFlow<Float>(0f)
+    private val _downloadProgress = MutableStateFlow(0f)
     val downloadProgress: StateFlow<Float> = _downloadProgress.asStateFlow()
-    
+
     private val _isDownloading = MutableStateFlow(false)
     val isDownloading: StateFlow<Boolean> = _isDownloading.asStateFlow()
 
-    private val prefs = application.getSharedPreferences("mpvEx_prefs", Context.MODE_PRIVATE)
     private val _isAutoUpdateEnabled = MutableStateFlow(
-        if (BuildConfig.ENABLE_UPDATE_FEATURE) prefs.getBoolean("auto_update", false) else false
+        if (BuildConfig.ENABLE_UPDATE_FEATURE) prefs.getBoolean("auto_update", true) else false
     )
     val isAutoUpdateEnabled: StateFlow<Boolean> = _isAutoUpdateEnabled.asStateFlow()
 
     fun toggleAutoUpdate(enabled: Boolean) {
-        // No-op if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return
-        }
-        
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return
         prefs.edit().putBoolean("auto_update", enabled).apply()
         _isAutoUpdateEnabled.value = enabled
         if (enabled) {
+            prefs.edit().remove(KEY_LAST_CHECK).apply()
             checkForUpdate(manual = false)
         }
     }
 
     init {
-        // Only initialize auto-update if feature is enabled
-        if (BuildConfig.ENABLE_UPDATE_FEATURE && isAutoUpdateEnabled.value) {
+        val lastCheck = prefs.getLong(KEY_LAST_CHECK, 0L)
+        val autoCheckAllowed = BuildConfig.UPDATE_URL_OVERRIDDEN || !isDebuggable
+        if (BuildConfig.ENABLE_UPDATE_FEATURE &&
+            isAutoUpdateEnabled.value &&
+            autoCheckAllowed &&
+            System.currentTimeMillis() - lastCheck >= AUTO_CHECK_INTERVAL_MS
+        ) {
             checkForUpdate(manual = false)
         }
     }
@@ -298,7 +397,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         object Loading : UpdateState()
         data class Available(val release: Release) : UpdateState()
         object NoUpdate : UpdateState()
-        object Error : UpdateState()
+        data class Error(val message: String) : UpdateState()
         data class ReadyToInstall(val release: Release) : UpdateState()
     }
 
@@ -306,69 +405,79 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         _updateState.value = UpdateState.Idle
     }
 
+    fun dismissError() {
+        if (_updateState.value is UpdateState.Error) _updateState.value = UpdateState.Idle
+    }
+
     fun checkForUpdate(manual: Boolean = false) {
-        // No-op if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return
-        }
-        
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return
+        if (_updateState.value is UpdateState.Loading || _isDownloading.value) return
+
         viewModelScope.launch {
             _updateState.value = UpdateState.Loading
             try {
                 val release = updateManager.checkForUpdate(forceShow = manual)
                 if (release != null) {
                     val existingFile = updateManager.getApkFile(release)
-                     if (existingFile != null) {
-                         _updateState.value = UpdateState.ReadyToInstall(release)
-                     } else {
-                         _updateState.value = UpdateState.Available(release)
-                     }
+                    _updateState.value = if (existingFile != null) {
+                        UpdateState.ReadyToInstall(release)
+                    } else {
+                        UpdateState.Available(release)
+                    }
                 } else {
-                    if (manual) _updateState.value = UpdateState.NoUpdate
-                    else _updateState.value = UpdateState.Idle
+                    _updateState.value = if (manual) UpdateState.NoUpdate else UpdateState.Idle
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
-                if (manual) _updateState.value = UpdateState.Error
-                else _updateState.value = UpdateState.Idle
+                _updateState.value = if (manual) {
+                    UpdateState.Error(e.message ?: "Couldn't check for updates.")
+                } else {
+                    UpdateState.Idle
+                }
+            } finally {
+                prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
             }
         }
     }
 
     fun downloadUpdate(release: Release) {
-        // No-op if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return
-        }
-        
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE || _isDownloading.value) return
+
         viewModelScope.launch {
             _isDownloading.value = true
+            _downloadProgress.value = 0f
             try {
                 updateManager.downloadUpdate(release).collect { progress ->
                     _downloadProgress.value = progress
                 }
-                _isDownloading.value = false
-                 _updateState.value = UpdateState.ReadyToInstall(release)
+                _updateState.value = UpdateState.ReadyToInstall(release)
             } catch (e: Exception) {
-                e.printStackTrace()
+                _updateState.value = UpdateState.Error(e.message ?: "Couldn't download the update.")
+            } finally {
                 _isDownloading.value = false
-                _updateState.value = UpdateState.Error 
             }
         }
     }
 
     fun installUpdate(release: Release) {
-        // No-op if update feature is disabled
-        if (!BuildConfig.ENABLE_UPDATE_FEATURE) {
-            return
-        }
-        
+        if (!BuildConfig.ENABLE_UPDATE_FEATURE) return
+
         val file = updateManager.getApkFile(release) ?: return
         val context = getApplication<Application>()
+
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(context, "Allow installs for mpvEx, then tap Install again.", Toast.LENGTH_LONG).show()
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + context.packageName),
+            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            runCatching { context.startActivity(settingsIntent) }
+            return
+        }
+
         val uri = FileProvider.getUriForFile(
             context,
-            "${context.packageName}.provider",
-            file
+            context.packageName + ".provider",
+            file,
         )
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
@@ -377,9 +486,8 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         }
         context.startActivity(intent)
     }
-    
+
     fun dismiss() {
-        // Clean up downloaded APK when user dismisses the dialog
         updateManager.clearCache()
         _updateState.value = UpdateState.Idle
     }
@@ -403,8 +511,11 @@ fun UpdateDialog(
     onAction: () -> Unit,
     onIgnore: () -> Unit
 ) {
-    val downloadSize = release.assets.find { it.name.endsWith(".apk") }?.size ?: 0L
+    val downloadSize = selectBestApkAsset(release.assets, Build.SUPPORTED_ABIS.toList())?.size
+        ?: release.assets.firstOrNull { it.name.endsWith(".apk") }?.size
+        ?: 0L
     val formattedDate = formatDate(release.publishedAt)
+    val notes = remember(release.body) { cleanReleaseNotes(release.body) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -441,6 +552,20 @@ fun UpdateDialog(
                     InfoRow(label = "Latest Version", value = release.tagName.removePrefix("v"))
                     InfoRow(label = "Release Date", value = formattedDate)
                     InfoRow(label = "Size", value = formatFileSize(downloadSize))
+
+                    if (notes.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Text(
+                            text = "What's new",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = notes,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
 
                 if (isDownloading) {

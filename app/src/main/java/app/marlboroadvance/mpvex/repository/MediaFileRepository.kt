@@ -303,6 +303,28 @@ object MediaFileRepository {
       result
     }
 
+  /**
+   * Returns every video in shared storage in one MediaStore query.
+   * Callers that need exclusions (for example blacklisted folders) filter the result.
+   */
+  suspend fun getAllVideos(context: Context): List<Video> =
+    withContext(Dispatchers.IO) {
+      try {
+        val videos = VideoScanUtils.getAllVideos(context)
+        val indexedBuckets = videos.mapTo(mutableSetOf()) { it.bucketId }
+
+        // Pick up folders that only exist in the external-volume scan or the filesystem fallback.
+        val missingFolderVideos =
+          getAllVideoFolders(context)
+            .filter { it.bucketId !in indexedBuckets }
+            .flatMap { folder -> VideoScanUtils.getVideosInFolder(context, folder.bucketId) }
+        (videos + missingFolderVideos).distinctBy { it.path }
+      } catch (e: Exception) {
+        Log.e(TAG, "Error getting all videos", e)
+        emptyList()
+      }
+    }
+
   suspend fun getVideosFromFiles(
     context: Context,
     files: List<File>,

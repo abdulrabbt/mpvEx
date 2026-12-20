@@ -129,30 +129,33 @@ object SortUtils {
     }
 
     override fun compare(a: String, b: String): Int {
+      // Normalize non-ASCII decimal digits so mixed-script names compare consistently.
+      val aText = normalizeDigits(a)
+      val bText = normalizeDigits(b)
       var ia = 0
       var ib = 0
 
       while (true) {
         // Skip ignored characters
-        while (ia < a.length && shouldSkip(a[ia])) ia++
-        while (ib < b.length && shouldSkip(b[ib])) ib++
+        while (ia < aText.length && shouldSkip(aText[ia])) ia++
+        while (ib < bText.length && shouldSkip(bText[ib])) ib++
 
         // One or both strings ended => shorter string is smaller
-        if (ia >= a.length || ib >= b.length) {
+        if (ia >= aText.length || ib >= bText.length) {
           return when {
-            ia >= a.length && ib >= b.length -> 0
-            ia >= a.length -> -1
+            ia >= aText.length && ib >= bText.length -> 0
+            ia >= aText.length -> -1
             else -> 1
           }
         }
 
-        val numA = parseNumber(a, ia)
-        val numB = parseNumber(b, ib)
+        val numA = parseNumber(aText, ia)
+        val numB = parseNumber(bText, ib)
 
         when {
           numA != null && numB != null -> {
             // Both numeric
-            val cmp = numA.value.compareTo(numB.value)
+            val cmp = compareNumberStrings(numA.digits, numB.digits)
             if (cmp != 0) return cmp
             // Numbers equal => advance past them and continue
             ia = numA.exclusiveEndIndex
@@ -160,8 +163,8 @@ object SortUtils {
           }
           else -> {
             // Compare single character
-            val ca = if (ignoreCase) a[ia].lowercaseChar() else a[ia]
-            val cb = if (ignoreCase) b[ib].lowercaseChar() else b[ib]
+            val ca = if (ignoreCase) aText[ia].lowercaseChar() else aText[ia]
+            val cb = if (ignoreCase) bText[ib].lowercaseChar() else bText[ib]
             val cmp = ca.compareTo(cb)
             if (cmp != 0) return cmp
             ia++
@@ -171,31 +174,37 @@ object SortUtils {
       }
     }
 
-    private data class ParsedNumber(val value: Int, val exclusiveEndIndex: Int)
+    private data class ParsedNumber(val digits: String, val exclusiveEndIndex: Int)
 
     private fun parseNumber(s: String, start: Int): ParsedNumber? {
       var i = start
 
-      var hasDigit = false
+      while (i < s.length && s[i] in '0'..'9') i++
+      if (i == start) return null
 
-      while (i < s.length) {
+      // Compare arbitrary-length runs as numbers by length then lexicographically.
+      var first = start
+      while (first < i - 1 && s[first] == '0') first++
+      return ParsedNumber(s.substring(first, i), i)
+    }
+
+    private fun compareNumberStrings(a: String, b: String): Int =
+      when {
+        a.length != b.length -> a.length.compareTo(b.length)
+        else -> a.compareTo(b)
+      }
+
+    private fun normalizeDigits(s: String): String {
+      var normalized: StringBuilder? = null
+      for (i in s.indices) {
         val c = s[i]
-        if (c.isDigit()) {
-          hasDigit = true
-          i++
-        } else {
-          break
-        }
+        if (c in '0'..'9') continue
+        val digit = Character.digit(c, 10)
+        if (digit < 0) continue
+        if (normalized == null) normalized = StringBuilder(s)
+        normalized.setCharAt(i, ('0' + digit))
       }
-
-      if (!hasDigit) return null
-
-      val numStr = s.substring(start, i)
-      return try {
-        ParsedNumber(numStr.toInt(), i)
-      } catch (_: Exception) {
-        null
-      }
+      return normalized?.toString() ?: s
     }
   }
 }

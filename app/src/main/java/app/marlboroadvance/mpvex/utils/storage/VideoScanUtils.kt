@@ -53,11 +53,20 @@ object VideoScanUtils {
     }
     
     /**
+     * Get every video from shared storage in one MediaStore query.
+     */
+    suspend fun getAllVideos(context: Context): List<Video> = withContext(Dispatchers.IO) {
+        val videosMap = mutableMapOf<String, Video>()
+        scanVideosFromMediaStore(context, null, videosMap)
+        videosMap.values.toList()
+    }
+
+    /**
      * Scan videos from MediaStore
      */
     private fun scanVideosFromMediaStore(
         context: Context,
-        folderPath: String,
+        folderPath: String?,
         videosMap: MutableMap<String, Video>
     ) {
         val projection = arrayOf(
@@ -73,9 +82,9 @@ object VideoScanUtils {
             MediaStore.Video.Media.HEIGHT
         )
         
-        val normalizedFolder = folderPath.trimEnd('/')
-        val selection = "${MediaStore.Video.Media.DATA} LIKE ?"
-        val selectionArgs = arrayOf("$normalizedFolder/%")
+        val normalizedFolder = folderPath?.trimEnd('/')
+        val selection = normalizedFolder?.let { "${MediaStore.Video.Media.DATA} LIKE ?" }
+        val selectionArgs = normalizedFolder?.let { arrayOf("$it/%") }
         
         try {
             context.contentResolver.query(
@@ -96,14 +105,20 @@ object VideoScanUtils {
                 val widthColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
                 val heightColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
                 
+                val folderSkipCache = mutableMapOf<String, Boolean>()
                 while (cursor.moveToNext()) {
-                    val path = cursor.getString(dataColumn)
+                    val path = cursor.getString(dataColumn) ?: continue
                     val file = File(path)
-                    
-                    // Only direct children
-                    if (file.parent?.trimEnd('/') != normalizedFolder) continue
                     if (!file.exists()) continue
-                    
+
+                    val parentPath = file.parent?.trimEnd('/') ?: continue
+                    if (normalizedFolder != null) {
+                        // Only direct children of the requested folder
+                        if (parentPath != normalizedFolder) continue
+                    } else if (folderSkipCache.getOrPut(parentPath) { FileFilterUtils.shouldSkipFolder(File(parentPath)) }) {
+                        continue
+                    }
+
                     val id = cursor.getLong(idColumn)
                     val displayName = cursor.getString(nameColumn)
                     val title = file.nameWithoutExtension
@@ -114,7 +129,7 @@ object VideoScanUtils {
                     val mimeType = cursor.getString(mimeTypeColumn) ?: "video/*"
                     val width = cursor.getInt(widthColumn)
                     val height = cursor.getInt(heightColumn)
-                    
+
                     val uri = Uri.withAppendedPath(
                         MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                         id.toString()
@@ -133,8 +148,8 @@ object VideoScanUtils {
                         dateModified = dateModified,
                         dateAdded = dateAdded,
                         mimeType = mimeType,
-                        bucketId = folderPath,
-                        bucketDisplayName = File(folderPath).name,
+                        bucketId = normalizedFolder ?: parentPath,
+                        bucketDisplayName = File(normalizedFolder ?: parentPath).name,
                         width = width,
                         height = height,
                         fps = 0f,
@@ -251,4 +266,3 @@ object VideoScanUtils {
     private fun formatFileSize(bytes: Long): String = MediaFormatUtils.formatFileSize(bytes)
     private fun formatResolution(width: Int, height: Int): String = MediaFormatUtils.formatResolution(width, height)
 }
-

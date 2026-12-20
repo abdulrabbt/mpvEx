@@ -37,16 +37,19 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import app.marlboroadvance.mpvex.database.entities.PlaybackStateEntity
 import app.marlboroadvance.mpvex.databinding.PlayerLayoutBinding
+import app.marlboroadvance.mpvex.database.repository.VideoMetadataCacheRepository
 import app.marlboroadvance.mpvex.domain.playbackstate.repository.PlaybackStateRepository
 import app.marlboroadvance.mpvex.preferences.AdvancedPreferences
 import app.marlboroadvance.mpvex.preferences.AudioPreferences
 import app.marlboroadvance.mpvex.preferences.BrowserPreferences
+import app.marlboroadvance.mpvex.preferences.FoldersPreferences
 import app.marlboroadvance.mpvex.preferences.PlayerPreferences
 import app.marlboroadvance.mpvex.preferences.SubtitlesPreferences
 import app.marlboroadvance.mpvex.ui.player.controls.PlayerControls
 import app.marlboroadvance.mpvex.ui.theme.MpvexTheme
 import app.marlboroadvance.mpvex.utils.history.RecentlyPlayedOps
 import app.marlboroadvance.mpvex.utils.media.HttpUtils
+import app.marlboroadvance.mpvex.utils.media.MetadataRetrieval
 import app.marlboroadvance.mpvex.utils.media.SubtitleOps
 import app.marlboroadvance.mpvex.utils.storage.FileTypeUtils
 import app.marlboroadvance.mpvex.utils.storage.FileFilterUtils
@@ -137,6 +140,16 @@ class PlayerActivity :
    * Preferences for browser settings.
    */
   private val browserPreferences: BrowserPreferences by inject()
+
+  /**
+   * Preferences for folder filtering.
+   */
+  private val foldersPreferences: FoldersPreferences by inject()
+
+  /**
+   * Cached metadata, used to match the all-videos UI's Duration ordering in playlists.
+   */
+  private val videoMetadataCache: VideoMetadataCacheRepository by inject()
 
   /**
    * Manager for file operations.
@@ -3548,31 +3561,52 @@ class PlayerActivity :
         val currentFile = File(currentPath)
         if (!currentFile.exists()) return@runCatching
 
-        val parentFolder = currentFile.parentFile ?: return@runCatching
-
-        val videoExtensions = FileTypeUtils.VIDEO_EXTENSIONS
-
-        val files = parentFolder.listFiles { file ->
-          file.isFile &&
-            FileTypeUtils.isVideoFile(file) &&
-            !FileFilterUtils.shouldSkipFile(file)
-        } ?: return@runCatching
-
         val launchSource = intent.getStringExtra("launch_source") ?: ""
-        val siblingFiles = if (launchSource == "video_list" || launchSource == "recently_played_button" || launchSource == "first_video_button") {
-          val videoSortType = browserPreferences.videoSortType.get()
-          val videoSortOrder = browserPreferences.videoSortOrder.get()
-          val bucketId = parentFolder.absolutePath.replace("\\", "/")
-          val videosInFolder =
-            app.marlboroadvance.mpvex.repository.MediaFileRepository.getVideosForBuckets(
-              context,
-              setOf(bucketId)
-            )
-          val sortedVideos = app.marlboroadvance.mpvex.utils.sort.SortUtils.sortVideos(videosInFolder, videoSortType, videoSortOrder)
-          sortedVideos.mapNotNull { video -> files.find { it.absolutePath == video.path } }
-        } else {
-          files.sortedWith { f1, f2 -> app.marlboroadvance.mpvex.utils.sort.SortUtils.NaturalOrderComparator.DEFAULT.compare(f1.name, f2.name) }
-        }
+        val videoSortType = browserPreferences.videoSortType.get()
+        val videoSortOrder = browserPreferences.videoSortOrder.get()
+        val siblingFiles =
+          if (launchSource == "all_videos") {
+            val blacklist = foldersPreferences.blacklistedFolders.get()
+            val allVideos =
+              app.marlboroadvance.mpvex.repository.MediaFileRepository
+                .getAllVideos(context)
+                .filterNot { it.bucketId in blacklist }
+            val enrichedVideos =
+              if (MetadataRetrieval.isVideoMetadataNeeded(browserPreferences)) {
+                MetadataRetrieval.enrichVideosIfNeeded(
+                  context = context,
+                  videos = allVideos,
+                  browserPreferences = browserPreferences,
+                  metadataCache = videoMetadataCache,
+                )
+              } else {
+                allVideos
+              }
+            app.marlboroadvance.mpvex.utils.sort.SortUtils
+              .sortVideos(enrichedVideos, videoSortType, videoSortOrder)
+              .map { video -> File(video.path) }
+          } else {
+            val parentFolder = currentFile.parentFile ?: return@runCatching
+            val files =
+              parentFolder.listFiles { file ->
+                file.isFile &&
+                  FileTypeUtils.isVideoFile(file) &&
+                  !FileFilterUtils.shouldSkipFile(file)
+              } ?: return@runCatching
+
+            if (launchSource == "video_list" || launchSource == "recently_played_button" || launchSource == "first_video_button") {
+              val bucketId = parentFolder.absolutePath.replace("\\", "/")
+              val videosInFolder =
+                app.marlboroadvance.mpvex.repository.MediaFileRepository.getVideosForBuckets(
+                  context,
+                  setOf(bucketId)
+                )
+              val sortedVideos = app.marlboroadvance.mpvex.utils.sort.SortUtils.sortVideos(videosInFolder, videoSortType, videoSortOrder)
+              sortedVideos.mapNotNull { video -> files.find { it.absolutePath == video.path } }
+            } else {
+              files.sortedWith { f1, f2 -> app.marlboroadvance.mpvex.utils.sort.SortUtils.NaturalOrderComparator.DEFAULT.compare(f1.name, f2.name) }
+            }
+          }
 
         if (siblingFiles.size <= 1) return@runCatching
 

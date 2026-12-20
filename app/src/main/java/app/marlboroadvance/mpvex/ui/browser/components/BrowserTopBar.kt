@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RemoveCircle
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SortByAlpha
 import androidx.compose.material.icons.filled.ViewComfy
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,12 +59,37 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.marlboroadvance.mpvex.R
 import app.marlboroadvance.mpvex.preferences.AppearancePreferences
+import app.marlboroadvance.mpvex.preferences.HomeViewMode
 import app.marlboroadvance.mpvex.preferences.preference.collectAsState
 import app.marlboroadvance.mpvex.ui.theme.DarkMode
 import app.marlboroadvance.mpvex.ui.theme.LocalThemeTransitionState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
+
+/**
+ * Top-bar button that switches the Home tab between All Videos and Folders.
+ */
+@Composable
+fun HomeViewModeToggleButton(
+  currentMode: HomeViewMode,
+  onModeChange: (HomeViewMode) -> Unit,
+) {
+  val showingAllVideos = currentMode == HomeViewMode.AllVideos
+  IconButton(
+    onClick = {
+      onModeChange(if (showingAllVideos) HomeViewMode.Folders else HomeViewMode.AllVideos)
+    },
+    modifier = Modifier.padding(horizontal = 2.dp),
+  ) {
+    Icon(
+      imageVector = if (showingAllVideos) Icons.Filled.Folder else Icons.Filled.VideoLibrary,
+      contentDescription = if (showingAllVideos) "Show folders" else "Show all videos",
+      modifier = Modifier.size(24.dp),
+      tint = MaterialTheme.colorScheme.secondary,
+    )
+  }
+}
 
 /**
  * Unified top bar for browser screens that switches between normal and selection modes

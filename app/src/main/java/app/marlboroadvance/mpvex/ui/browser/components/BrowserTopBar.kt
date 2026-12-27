@@ -16,7 +16,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
-import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RemoveCircle
@@ -24,7 +24,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SortByAlpha
-import androidx.compose.material.icons.filled.ViewComfy
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
@@ -83,7 +83,7 @@ fun HomeViewModeToggleButton(
     modifier = Modifier.padding(horizontal = 2.dp),
   ) {
     Icon(
-      imageVector = if (showingAllVideos) Icons.Filled.Folder else Icons.Filled.VideoLibrary,
+      imageVector = if (showingAllVideos) Icons.Filled.FolderOpen else Icons.Filled.VideoLibrary,
       contentDescription = if (showingAllVideos) "Show folders" else "Show all videos",
       modifier = Modifier.size(24.dp),
       tint = MaterialTheme.colorScheme.secondary,
@@ -294,8 +294,8 @@ private fun NormalTopBar(
           modifier = Modifier.padding(horizontal = 2.dp),
         ) {
           Icon(
-            Icons.Default.ViewComfy,
-            contentDescription = stringResource(R.string.sort),
+            Icons.Filled.Tune,
+            contentDescription = stringResource(R.string.sort_view_options),
             modifier = Modifier.size(24.dp),
             tint = MaterialTheme.colorScheme.secondary,
           )

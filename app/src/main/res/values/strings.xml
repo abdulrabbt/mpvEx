@@ -367,6 +367,7 @@
   <string name="selection_options">Selection options</string>
   <string name="back">Back</string>
   <string name="sort">Sort</string>
+  <string name="sort_view_options">Sort &amp; view options</string>
   <string name="rename">Rename</string>
   <string name="info">Info</string>
   <string name="delete">Delete</string>

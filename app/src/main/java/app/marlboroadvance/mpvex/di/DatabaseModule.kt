@@ -11,6 +11,7 @@ import app.marlboroadvance.mpvex.database.repository.RecentlyPlayedRepositoryImp
 import app.marlboroadvance.mpvex.domain.playbackstate.repository.PlaybackStateRepository
 import app.marlboroadvance.mpvex.domain.recentlyplayed.repository.RecentlyPlayedRepository
 import app.marlboroadvance.mpvex.domain.thumbnail.ThumbnailRepository
+import app.marlboroadvance.mpvex.repository.DuplicateVideoRepository
 import kotlinx.serialization.json.Json
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.singleOf
@@ -354,6 +355,7 @@ val MIGRATION_7_8 = object : Migration(7, 8) {
  * Changes:
  * - Ensures PlaybackStateEntity has the correct schema by recreating the table
  * - Preserves all existing data during the migration
+ * - Adds video_fingerprints table for cached duplicate-detection hashes
  */
 val MIGRATION_8_9 = object : Migration(8, 9) {
   override fun migrate(db: SupportSQLiteDatabase) {
@@ -450,6 +452,21 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
       } else {
         android.util.Log.d("Migration_8_9", "Schema is correct, no repair needed")
       }
+
+      // Cached SHA-256 fingerprints used by the Duplicate videos tool.
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `video_fingerprints` (
+          `path` TEXT NOT NULL,
+          `size` INTEGER NOT NULL,
+          `dateModified` INTEGER NOT NULL,
+          `sha256` TEXT NOT NULL,
+          `algorithmVersion` INTEGER NOT NULL,
+          `computedAt` INTEGER NOT NULL,
+          PRIMARY KEY(`path`)
+        )
+        """.trimIndent(),
+      )
       
       android.util.Log.d("Migration_8_9", "Migration completed successfully")
     } catch (e: Exception) {
@@ -509,6 +526,14 @@ val DatabaseModule =
     single {
       PlaylistRepository(
         playlistDao = get<MpvExDatabase>().playlistDao(),
+      )
+    }
+
+    single {
+      DuplicateVideoRepository(
+        context = androidContext(),
+        fingerprintDao = get<MpvExDatabase>().videoFingerprintDao(),
+        foldersPreferences = get(),
       )
     }
   }

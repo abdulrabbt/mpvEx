@@ -3,6 +3,7 @@ package app.marlboroadvance.mpvex.ui.preferences
 import androidx.annotation.StringRes
 import app.marlboroadvance.mpvex.R
 import app.marlboroadvance.mpvex.presentation.Screen
+import app.marlboroadvance.mpvex.ui.duplicates.DuplicateVideosScreen
 
 /**
  * Represents a searchable preference item.
@@ -344,6 +345,16 @@ object SearchablePreferences {
                 keywords = listOf("folders", "blacklist", "hide", "exclude", "manage"),
                 category = "Folders",
                 screen = FoldersPreferencesScreen,
+            ))
+            add(SearchablePreference(
+                titleRes = R.string.pref_duplicate_videos_title,
+                summaryRes = R.string.pref_duplicate_videos_summary,
+                keywords = listOf(
+                    "duplicate", "duplicates", "copies", "same video",
+                    "cleanup", "storage", "free space",
+                ),
+                category = "File Management",
+                screen = DuplicateVideosScreen,
             ))
 
             // Decoder preferences

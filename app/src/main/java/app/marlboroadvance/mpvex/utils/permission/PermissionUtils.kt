@@ -232,6 +232,14 @@ object PermissionUtils {
   object StorageOps {
     private const val TAG = "StorageOps"
 
+    data class VideoDeletionResult(
+      val deletedVideos: List<Video>,
+      val failedVideos: List<Video>,
+    ) {
+      val deletedCount: Int get() = deletedVideos.size
+      val failedCount: Int get() = failedVideos.size
+    }
+
     /**
      * Check if MANAGE_EXTERNAL_STORAGE permission is available and granted
      */
@@ -248,7 +256,16 @@ object PermissionUtils {
     suspend fun deleteVideos(
       context: Context,
       videos: List<Video>,
-    ): Pair<Int, Int> =
+    ): Pair<Int, Int> {
+      val result = deleteVideosWithResult(context, videos)
+      return result.deletedCount to result.failedCount
+    }
+
+    /** Deletes videos and reports which exact items succeeded or failed. */
+    suspend fun deleteVideosWithResult(
+      context: Context,
+      videos: List<Video>,
+    ): VideoDeletionResult =
       withContext(Dispatchers.IO) {
         if (!BuildConfig.SCOPED_STORAGE_ONLY || hasManageStoragePermission()) {
           deleteVideosDirectly(context, videos)
@@ -260,10 +277,10 @@ object PermissionUtils {
     /**
      * Delete videos using direct file operations (requires MANAGE_EXTERNAL_STORAGE on Android 11+)
      */
-    private suspend fun deleteVideosDirectly(context: Context, videos: List<Video>): Pair<Int, Int> =
+    private suspend fun deleteVideosDirectly(context: Context, videos: List<Video>): VideoDeletionResult =
       withContext(Dispatchers.IO) {
-        var failed = 0
         val deletedVideos = mutableListOf<Video>()
+        val failedVideos = mutableListOf<Video>()
 
         for (video in videos) {
           try {
@@ -272,18 +289,18 @@ object PermissionUtils {
               deletedVideos += video
               Log.d(TAG, "✓ Deleted: ${video.displayName}")
             } else {
-              failed++
+              failedVideos += video
               Log.w(TAG, "✗ Failed to delete: ${video.displayName}")
             }
           } catch (e: Exception) {
-            failed++
+            failedVideos += video
             Log.e(TAG, "✗ Error deleting ${video.displayName}", e)
           }
         }
 
         finalizeDeletion(context, deletedVideos)
 
-        Pair(deletedVideos.size, failed)
+        VideoDeletionResult(deletedVideos, failedVideos)
       }
 
     /**
@@ -321,10 +338,10 @@ object PermissionUtils {
     private suspend fun deleteVideosScoped(
       context: Context,
       videos: List<Video>,
-    ): Pair<Int, Int> =
+    ): VideoDeletionResult =
       withContext(Dispatchers.IO) {
-        var failed = 0
         val deletedVideos = mutableListOf<Video>()
+        val failedVideos = mutableListOf<Video>()
 
         val contentVideos = videos.filter { it.uri.scheme == "content" }
         val fileVideos = videos.filter { it.uri.scheme != "content" }
@@ -337,7 +354,7 @@ object PermissionUtils {
               Log.d(TAG, "✓ Deleted (scoped request): ${video.displayName}")
             }
           } else {
-            failed += contentVideos.size
+            failedVideos += contentVideos
             Log.w(TAG, "✗ Delete request denied/cancelled for ${contentVideos.size} item(s)")
           }
         } else {
@@ -348,11 +365,11 @@ object PermissionUtils {
                 deletedVideos += video
                 Log.d(TAG, "✓ Deleted (scoped): ${video.displayName}")
               } else {
-                failed++
+                failedVideos += video
                 Log.w(TAG, "✗ Failed to delete (scoped): ${video.displayName}")
               }
             } catch (e: Exception) {
-              failed++
+              failedVideos += video
               Log.e(TAG, "✗ Error deleting (scoped) ${video.displayName}", e)
             }
           }
@@ -365,18 +382,18 @@ object PermissionUtils {
               deletedVideos += video
               Log.d(TAG, "✓ Deleted (file fallback): ${video.displayName}")
             } else {
-              failed++
+              failedVideos += video
               Log.w(TAG, "✗ Failed to delete (file fallback): ${video.displayName}")
             }
           } catch (e: Exception) {
-            failed++
+            failedVideos += video
             Log.e(TAG, "✗ Error deleting (file fallback) ${video.displayName}", e)
           }
         }
 
         finalizeDeletion(context, deletedVideos)
 
-        Pair(deletedVideos.size, failed)
+        VideoDeletionResult(deletedVideos, failedVideos)
       }
 
     /**

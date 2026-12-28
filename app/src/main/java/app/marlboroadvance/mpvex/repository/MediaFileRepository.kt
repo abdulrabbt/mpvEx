@@ -325,6 +325,21 @@ object MediaFileRepository {
       }
     }
 
+  /**
+   * Like [getAllVideos], but propagates MediaStore query failures so storage errors are
+   * not mistaken for a genuinely empty library.
+   */
+  suspend fun getAllVideosStrict(context: Context): List<Video> =
+    withContext(Dispatchers.IO) {
+      val videos = VideoScanUtils.getAllVideosStrict(context)
+      val indexedBuckets = videos.mapTo(mutableSetOf()) { it.bucketId }
+      val missingFolderVideos =
+        getAllVideoFolders(context)
+          .filter { it.bucketId !in indexedBuckets }
+          .flatMap { folder -> VideoScanUtils.getVideosInFolder(context, folder.bucketId) }
+      (videos + missingFolderVideos).distinctBy { it.path }
+    }
+
   suspend fun getVideosFromFiles(
     context: Context,
     files: List<File>,

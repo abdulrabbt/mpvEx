@@ -6,20 +6,24 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import app.marlboroadvance.mpvex.utils.media.OpenDocumentTreeContract
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -130,8 +134,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import my.nanihadesuka.compose.LazyColumnScrollbar
-import my.nanihadesuka.compose.LazyVerticalGridScrollbar
+import my.nanihadesuka.compose.InternalLazyColumnScrollbar
+import my.nanihadesuka.compose.InternalLazyVerticalGridScrollbar
 import my.nanihadesuka.compose.ScrollbarSelectionActionable
 import my.nanihadesuka.compose.ScrollbarSelectionMode
 import my.nanihadesuka.compose.ScrollbarSettings
@@ -942,28 +946,15 @@ private fun VideoListContent(
               .fillMaxSize()
               .padding(bottom = navigationBarHeight)
           ) {
-            LazyVerticalGridScrollbar(
+            LazyVerticalGrid(
+              columns = GridCells.Fixed(columns),
               state = gridState,
-              settings = scrollbarSettings,
-              indicatorContent = { index, isThumbSelected ->
-                if (isThumbSelected) {
-                  val visibleCount = gridState.layoutInfo.visibleItemsInfo.size
-                  ScrollPositionIndicator(
-                    position = (index + visibleCount).coerceAtMost(videosWithInfo.size),
-                    total = videosWithInfo.size,
-                  )
-                }
-              },
-            ) {
-              LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                state = gridState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                  start = 8.dp,
-                  end = 8.dp,
-                  bottom = if (showFloatingBottomBar) 88.dp else 16.dp
-                ),
+              modifier = Modifier.fillMaxSize(),
+              contentPadding = PaddingValues(
+                start = 8.dp,
+                end = 8.dp,
+                bottom = if (showFloatingBottomBar) 88.dp else 16.dp
+              ),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -995,35 +986,43 @@ private fun VideoListContent(
               )
             }
             }
+            if (hasEnoughItems) {
+              // Track goes between the list and the scrubber so it stays
+              // behind the thumb and indicator.
+              VideoScrollbarTrack(
+                visible = scrollbarVisible,
+                modifier = Modifier.align(Alignment.CenterEnd),
+              )
+              InternalLazyVerticalGridScrollbar(
+                state = gridState,
+                modifier = Modifier.matchParentSize(),
+                settings = scrollbarSettings,
+                indicatorContent = { index, isThumbSelected ->
+                  if (isThumbSelected) {
+                    val visibleCount = gridState.layoutInfo.visibleItemsInfo.size
+                    ScrollPositionIndicator(
+                      position = (index + visibleCount).coerceAtMost(videosWithInfo.size),
+                      total = videosWithInfo.size,
+                    )
+                  }
+                },
+              )
+            }
           }
-        }
         } else {
           Box(
             modifier = Modifier
               .fillMaxSize()
               .padding(bottom = navigationBarHeight)
           ) {
-            LazyColumnScrollbar(
+            LazyColumn(
               state = listState,
-              settings = scrollbarSettings,
-              indicatorContent = { index, isThumbSelected ->
-                if (isThumbSelected) {
-                  val visibleCount = listState.layoutInfo.visibleItemsInfo.size
-                  ScrollPositionIndicator(
-                    position = (index + visibleCount).coerceAtMost(videosWithInfo.size),
-                    total = videosWithInfo.size,
-                  )
-                }
-              },
-            ) {
-              LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                  start = 8.dp,
-                  end = 8.dp,
-                  bottom = if (showFloatingBottomBar) 88.dp else 16.dp
-                ),
+              modifier = Modifier.fillMaxSize(),
+              contentPadding = PaddingValues(
+                start = 8.dp,
+                end = 8.dp,
+                bottom = if (showFloatingBottomBar) 88.dp else 16.dp
+              ),
             ) {
               items(
                 count = videosWithInfo.size,
@@ -1052,13 +1051,57 @@ private fun VideoListContent(
                 )
               }
             }
+            if (hasEnoughItems) {
+              VideoScrollbarTrack(
+                visible = scrollbarVisible,
+                modifier = Modifier.align(Alignment.CenterEnd),
+              )
+              InternalLazyColumnScrollbar(
+                state = listState,
+                modifier = Modifier.matchParentSize(),
+                settings = scrollbarSettings,
+                indicatorContent = { index, isThumbSelected ->
+                  if (isThumbSelected) {
+                    val visibleCount = listState.layoutInfo.visibleItemsInfo.size
+                    ScrollPositionIndicator(
+                      position = (index + visibleCount).coerceAtMost(videosWithInfo.size),
+                      total = videosWithInfo.size,
+                    )
+                  }
+                },
+              )
+            }
           }
         }
         }
       }
-      }
-    }
   }
+}
+
+/**
+ * Full-height rail behind the video-list scrubber so the available scroll path
+ * is visible while the scrubber is active. Matches the thumb's 8 dp width and
+ * 16 dp end inset.
+ */
+@Composable
+private fun VideoScrollbarTrack(
+  visible: Boolean,
+  modifier: Modifier = Modifier,
+) {
+  val trackAlpha by animateFloatAsState(
+    targetValue = if (visible) 1f else 0f,
+    animationSpec = tween(durationMillis = 300),
+    label = "scrollbarTrackAlpha",
+  )
+  Box(
+    modifier = modifier
+      .fillMaxHeight()
+      .padding(end = 16.dp)
+      .width(8.dp)
+      .clip(RoundedCornerShape(50))
+      .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f * trackAlpha)),
+  )
+}
 
 @Composable
 private fun ScrollPositionIndicator(

@@ -6,20 +6,24 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import app.marlboroadvance.mpvex.utils.media.OpenDocumentTreeContract
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -51,6 +55,7 @@ import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SearchBar
 import androidx.compose.material3.SearchBarDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
@@ -61,7 +66,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -126,15 +130,20 @@ import app.marlboroadvance.mpvex.utils.media.CopyPasteOps
 import app.marlboroadvance.mpvex.utils.media.MediaUtils
 import app.marlboroadvance.mpvex.utils.sort.SortUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import my.nanihadesuka.compose.LazyColumnScrollbar
-import my.nanihadesuka.compose.LazyVerticalGridScrollbar
+import my.nanihadesuka.compose.InternalLazyColumnScrollbar
+import my.nanihadesuka.compose.InternalLazyVerticalGridScrollbar
+import my.nanihadesuka.compose.ScrollbarSelectionActionable
+import my.nanihadesuka.compose.ScrollbarSelectionMode
 import my.nanihadesuka.compose.ScrollbarSettings
 import org.koin.compose.koinInject
 import java.io.File
 import kotlin.math.roundToInt
+
+private const val SCROLLBAR_VISIBLE_AFTER_SCROLL_MS = 5_000L
 
 
 @Serializable
@@ -878,22 +887,37 @@ private fun VideoListContent(
       
       val coroutineScope = rememberCoroutineScope()
 
-      val isAtTop by remember {
-        derivedStateOf {
-          if (mediaLayoutMode == MediaLayoutMode.GRID) {
-            gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
-          } else {
-            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
-          }
-        }
-      }
-
       val hasEnoughItems = videosWithInfo.size > 20
 
-      val scrollbarAlpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (isAtTop || !hasEnoughItems) 0f else 1f,
-        animationSpec = androidx.compose.animation.core.tween(durationMillis = 200),
-        label = "scrollbarAlpha",
+      val isScrolling =
+        if (mediaLayoutMode == MediaLayoutMode.GRID) gridState.isScrollInProgress
+        else listState.isScrollInProgress
+      val firstVisibleIndex =
+        if (mediaLayoutMode == MediaLayoutMode.GRID) gridState.firstVisibleItemIndex
+        else listState.firstVisibleItemIndex
+      val firstVisibleOffset =
+        if (mediaLayoutMode == MediaLayoutMode.GRID) gridState.firstVisibleItemScrollOffset
+        else listState.firstVisibleItemScrollOffset
+
+      // 40 dp draggable strip at the end: 16 dp inset + 8 dp thumb + 16 dp.
+      // Tapping anywhere on it jumps straight to that position.
+      val scrollbarVisible = rememberScrollbarVisible(
+        enabled = hasEnoughItems,
+        isScrolling = isScrolling,
+        firstVisibleIndex = firstVisibleIndex,
+        firstVisibleOffset = firstVisibleOffset,
+      )
+
+      val scrollbarSettings = ScrollbarSettings(
+        alwaysShowScrollbar = scrollbarVisible,
+        scrollbarPadding = 16.dp,
+        thumbThickness = 8.dp,
+        thumbUnselectedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
+        thumbSelectedColor = MaterialTheme.colorScheme.primary,
+        selectionMode = ScrollbarSelectionMode.Full,
+        selectionActionable = ScrollbarSelectionActionable.WhenVisible,
+        hideDelayMillis = 0, // Visibility is timed above; the library only fades.
+        durationAnimationMillis = 300,
       )
 
       PullRefreshBox(
@@ -914,22 +938,15 @@ private fun VideoListContent(
               .fillMaxSize()
               .padding(bottom = navigationBarHeight)
           ) {
-            LazyVerticalGridScrollbar(
+            LazyVerticalGrid(
+              columns = GridCells.Fixed(columns),
               state = gridState,
-              settings = ScrollbarSettings(
-                thumbUnselectedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f * scrollbarAlpha),
-                thumbSelectedColor = MaterialTheme.colorScheme.primary.copy(alpha = scrollbarAlpha),
+              modifier = Modifier.fillMaxSize(),
+              contentPadding = PaddingValues(
+                start = 8.dp,
+                end = 8.dp,
+                bottom = if (showFloatingBottomBar) 88.dp else 16.dp
               ),
-            ) {
-              LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                state = gridState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                  start = 8.dp,
-                  end = 8.dp,
-                  bottom = if (showFloatingBottomBar) 88.dp else 16.dp
-                ),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -961,29 +978,42 @@ private fun VideoListContent(
               )
             }
             }
+            if (hasEnoughItems) {
+              VideoScrollbarTrack(
+                visible = scrollbarVisible,
+                settings = scrollbarSettings,
+                modifier = Modifier.align(Alignment.CenterEnd),
+              )
+              InternalLazyVerticalGridScrollbar(
+                state = gridState,
+                modifier = Modifier.matchParentSize(),
+                settings = scrollbarSettings,
+                indicatorContent = { index, isThumbSelected ->
+                  if (isThumbSelected) {
+                    ScrollPositionIndicator(
+                      index = index,
+                      visibleCount = gridState.layoutInfo.visibleItemsInfo.size,
+                      total = videosWithInfo.size,
+                    )
+                  }
+                },
+              )
+            }
           }
-        }
         } else {
           Box(
             modifier = Modifier
               .fillMaxSize()
               .padding(bottom = navigationBarHeight)
           ) {
-            LazyColumnScrollbar(
+            LazyColumn(
               state = listState,
-              settings = ScrollbarSettings(
-                thumbUnselectedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f * scrollbarAlpha),
-                thumbSelectedColor = MaterialTheme.colorScheme.primary.copy(alpha = scrollbarAlpha),
+              modifier = Modifier.fillMaxSize(),
+              contentPadding = PaddingValues(
+                start = 8.dp,
+                end = 8.dp,
+                bottom = if (showFloatingBottomBar) 88.dp else 16.dp
               ),
-            ) {
-              LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                  start = 8.dp,
-                  end = 8.dp,
-                  bottom = if (showFloatingBottomBar) 88.dp else 16.dp
-                ),
             ) {
               items(
                 count = videosWithInfo.size,
@@ -1012,13 +1042,107 @@ private fun VideoListContent(
                 )
               }
             }
+            if (hasEnoughItems) {
+              VideoScrollbarTrack(
+                visible = scrollbarVisible,
+                settings = scrollbarSettings,
+                modifier = Modifier.align(Alignment.CenterEnd),
+              )
+              InternalLazyColumnScrollbar(
+                state = listState,
+                modifier = Modifier.matchParentSize(),
+                settings = scrollbarSettings,
+                indicatorContent = { index, isThumbSelected ->
+                  if (isThumbSelected) {
+                    ScrollPositionIndicator(
+                      index = index,
+                      visibleCount = listState.layoutInfo.visibleItemsInfo.size,
+                      total = videosWithInfo.size,
+                    )
+                  }
+                },
+              )
+            }
           }
         }
         }
       }
+  }
+}
+
+/**
+ * Tracks whether the scrubber should be shown: while scrolling and for five
+ * seconds after the last scroll or thumb drag. Any visible-item change restarts
+ * the countdown so dragging the thumb keeps it on screen.
+ */
+@Composable
+private fun rememberScrollbarVisible(
+  enabled: Boolean,
+  isScrolling: Boolean,
+  firstVisibleIndex: Int,
+  firstVisibleOffset: Int,
+): Boolean {
+  var visible by remember { mutableStateOf(false) }
+  LaunchedEffect(enabled, isScrolling, firstVisibleIndex, firstVisibleOffset) {
+    when {
+      !enabled -> visible = false
+      isScrolling -> visible = true
+      visible -> {
+        delay(SCROLLBAR_VISIBLE_AFTER_SCROLL_MS)
+        visible = false
       }
     }
   }
+  return visible
+}
+
+/**
+ * Full-height rail behind the scrubber so the scroll path is visible while it
+ * is active. Its width, end inset, and fade duration follow [settings] so the
+ * rail stays aligned with the thumb.
+ */
+@Composable
+private fun VideoScrollbarTrack(
+  visible: Boolean,
+  settings: ScrollbarSettings,
+  modifier: Modifier = Modifier,
+) {
+  val trackAlpha by animateFloatAsState(
+    targetValue = if (visible) 1f else 0f,
+    animationSpec = tween(durationMillis = settings.durationAnimationMillis),
+    label = "scrollbarTrackAlpha",
+  )
+  Box(
+    modifier = modifier
+      .fillMaxHeight()
+      .padding(end = settings.scrollbarPadding)
+      .width(settings.thumbThickness)
+      .clip(RoundedCornerShape(50))
+      .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f * trackAlpha)),
+  )
+}
+
+@Composable
+private fun ScrollPositionIndicator(
+  index: Int,
+  visibleCount: Int,
+  total: Int,
+) {
+  val position = (index + visibleCount).coerceIn(1, total.coerceAtLeast(1))
+  Surface(
+    modifier = Modifier.padding(end = 8.dp),
+    shape = RoundedCornerShape(50),
+    color = MaterialTheme.colorScheme.inverseSurface,
+    contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+    shadowElevation = 4.dp,
+  ) {
+    Text(
+      text = "$position / $total",
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+      style = MaterialTheme.typography.labelLarge,
+    )
+  }
+}
 
 /**
  * A looping loading spinner driven by frame time rather than [androidx.compose.animation.core.InfiniteTransition].

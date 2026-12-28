@@ -899,24 +899,16 @@ private fun VideoListContent(
         if (mediaLayoutMode == MediaLayoutMode.GRID) gridState.firstVisibleItemScrollOffset
         else listState.firstVisibleItemScrollOffset
 
-      // Keep the scrubber visible while scrolling and for five seconds after the
-      // last scroll or thumb movement (watching the visible item resets the timer
-      // while dragging). The whole 40 dp strip at the end is draggable and a tap
-      // jumps straight to that position.
-      var scrollbarVisible by remember { mutableStateOf(false) }
-      LaunchedEffect(hasEnoughItems, isScrolling, firstVisibleIndex, firstVisibleOffset) {
-        when {
-          !hasEnoughItems -> scrollbarVisible = false
-          isScrolling -> scrollbarVisible = true
-          scrollbarVisible -> {
-            delay(SCROLLBAR_VISIBLE_AFTER_SCROLL_MS)
-            scrollbarVisible = false
-          }
-        }
-      }
+      // 40 dp draggable strip at the end: 16 dp inset + 8 dp thumb + 16 dp.
+      // Tapping anywhere on it jumps straight to that position.
+      val scrollbarVisible = rememberScrollbarVisible(
+        enabled = hasEnoughItems,
+        isScrolling = isScrolling,
+        firstVisibleIndex = firstVisibleIndex,
+        firstVisibleOffset = firstVisibleOffset,
+      )
 
       val scrollbarSettings = ScrollbarSettings(
-        enabled = hasEnoughItems,
         alwaysShowScrollbar = scrollbarVisible,
         scrollbarPadding = 16.dp,
         thumbThickness = 8.dp,
@@ -924,7 +916,7 @@ private fun VideoListContent(
         thumbSelectedColor = MaterialTheme.colorScheme.primary,
         selectionMode = ScrollbarSelectionMode.Full,
         selectionActionable = ScrollbarSelectionActionable.WhenVisible,
-        hideDelayMillis = 0,
+        hideDelayMillis = 0, // Visibility is timed above; the library only fades.
         durationAnimationMillis = 300,
       )
 
@@ -987,10 +979,9 @@ private fun VideoListContent(
             }
             }
             if (hasEnoughItems) {
-              // Track goes between the list and the scrubber so it stays
-              // behind the thumb and indicator.
               VideoScrollbarTrack(
                 visible = scrollbarVisible,
+                settings = scrollbarSettings,
                 modifier = Modifier.align(Alignment.CenterEnd),
               )
               InternalLazyVerticalGridScrollbar(
@@ -999,9 +990,9 @@ private fun VideoListContent(
                 settings = scrollbarSettings,
                 indicatorContent = { index, isThumbSelected ->
                   if (isThumbSelected) {
-                    val visibleCount = gridState.layoutInfo.visibleItemsInfo.size
                     ScrollPositionIndicator(
-                      position = (index + visibleCount).coerceAtMost(videosWithInfo.size),
+                      index = index,
+                      visibleCount = gridState.layoutInfo.visibleItemsInfo.size,
                       total = videosWithInfo.size,
                     )
                   }
@@ -1054,6 +1045,7 @@ private fun VideoListContent(
             if (hasEnoughItems) {
               VideoScrollbarTrack(
                 visible = scrollbarVisible,
+                settings = scrollbarSettings,
                 modifier = Modifier.align(Alignment.CenterEnd),
               )
               InternalLazyColumnScrollbar(
@@ -1062,9 +1054,9 @@ private fun VideoListContent(
                 settings = scrollbarSettings,
                 indicatorContent = { index, isThumbSelected ->
                   if (isThumbSelected) {
-                    val visibleCount = listState.layoutInfo.visibleItemsInfo.size
                     ScrollPositionIndicator(
-                      position = (index + visibleCount).coerceAtMost(videosWithInfo.size),
+                      index = index,
+                      visibleCount = listState.layoutInfo.visibleItemsInfo.size,
                       total = videosWithInfo.size,
                     )
                   }
@@ -1079,25 +1071,52 @@ private fun VideoListContent(
 }
 
 /**
- * Full-height rail behind the video-list scrubber so the available scroll path
- * is visible while the scrubber is active. Matches the thumb's 8 dp width and
- * 16 dp end inset.
+ * Tracks whether the scrubber should be shown: while scrolling and for five
+ * seconds after the last scroll or thumb drag. Any visible-item change restarts
+ * the countdown so dragging the thumb keeps it on screen.
+ */
+@Composable
+private fun rememberScrollbarVisible(
+  enabled: Boolean,
+  isScrolling: Boolean,
+  firstVisibleIndex: Int,
+  firstVisibleOffset: Int,
+): Boolean {
+  var visible by remember { mutableStateOf(false) }
+  LaunchedEffect(enabled, isScrolling, firstVisibleIndex, firstVisibleOffset) {
+    when {
+      !enabled -> visible = false
+      isScrolling -> visible = true
+      visible -> {
+        delay(SCROLLBAR_VISIBLE_AFTER_SCROLL_MS)
+        visible = false
+      }
+    }
+  }
+  return visible
+}
+
+/**
+ * Full-height rail behind the scrubber so the scroll path is visible while it
+ * is active. Its width, end inset, and fade duration follow [settings] so the
+ * rail stays aligned with the thumb.
  */
 @Composable
 private fun VideoScrollbarTrack(
   visible: Boolean,
+  settings: ScrollbarSettings,
   modifier: Modifier = Modifier,
 ) {
   val trackAlpha by animateFloatAsState(
     targetValue = if (visible) 1f else 0f,
-    animationSpec = tween(durationMillis = 300),
+    animationSpec = tween(durationMillis = settings.durationAnimationMillis),
     label = "scrollbarTrackAlpha",
   )
   Box(
     modifier = modifier
       .fillMaxHeight()
-      .padding(end = 16.dp)
-      .width(8.dp)
+      .padding(end = settings.scrollbarPadding)
+      .width(settings.thumbThickness)
       .clip(RoundedCornerShape(50))
       .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f * trackAlpha)),
   )
@@ -1105,9 +1124,11 @@ private fun VideoScrollbarTrack(
 
 @Composable
 private fun ScrollPositionIndicator(
-  position: Int,
+  index: Int,
+  visibleCount: Int,
   total: Int,
 ) {
+  val position = (index + visibleCount).coerceIn(1, total.coerceAtLeast(1))
   Surface(
     modifier = Modifier.padding(end = 8.dp),
     shape = RoundedCornerShape(50),
@@ -1116,7 +1137,7 @@ private fun ScrollPositionIndicator(
     shadowElevation = 4.dp,
   ) {
     Text(
-      text = "${position.coerceAtLeast(1)} / $total",
+      text = "$position / $total",
       modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
       style = MaterialTheme.typography.labelLarge,
     )

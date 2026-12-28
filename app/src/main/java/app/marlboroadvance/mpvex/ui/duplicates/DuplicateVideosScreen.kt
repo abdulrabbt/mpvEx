@@ -40,7 +40,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -101,6 +100,28 @@ import kotlinx.serialization.Serializable
 private val THUMBNAIL_WIDTH = 96.dp
 private val THUMBNAIL_ASPECT = 16f / 9f
 
+private data class RemovableCopies(val bytes: Long, val count: Int)
+
+/** Bytes/copies that can actually be removed from this group in the current mode. */
+private fun DuplicateGroupUi.removableCopies(moveToTrash: Boolean): RemovableCopies {
+  if (!moveToTrash) {
+    return RemovableCopies(
+      bytes = videos.sumOf { it.size } - videos.maxOf { it.size },
+      count = videos.size - 1,
+    )
+  }
+  val trashable = videos.filter { it.uri.scheme == "content" }
+  if (trashable.isEmpty()) return RemovableCopies(0L, 0)
+  val bytes =
+    if (trashable.size == videos.size) {
+      trashable.sumOf { it.size } - trashable.maxOf { it.size }
+    } else {
+      // An untrashable copy always remains, so every trashable copy can be removed.
+      trashable.sumOf { it.size }
+    }
+  return RemovableCopies(bytes, trashable.size)
+}
+
 @Serializable
 object DuplicateVideosScreen : Screen {
   @OptIn(ExperimentalPermissionsApi::class)
@@ -131,6 +152,7 @@ private fun DuplicateTopBar(
   onBack: () -> Unit,
   onRefresh: (() -> Unit)? = null,
   refreshEnabled: Boolean = true,
+  backEnabled: Boolean = true,
 ) {
   BrowserTopBar(
     title = "Duplicates",
@@ -139,6 +161,7 @@ private fun DuplicateTopBar(
     totalCount = 0,
     onCancelSelection = {},
     onBackClick = onBack,
+    backEnabled = backEnabled,
     additionalActions = {
       if (onRefresh != null) {
         IconButton(onClick = onRefresh, enabled = refreshEnabled) {
@@ -205,17 +228,20 @@ private fun DuplicateVideosContent() {
     state is DuplicateVideosUiState.Intro ||
       state is DuplicateVideosUiState.Results ||
       state is DuplicateVideosUiState.Error
+  val trashSupported = PermissionUtils.StorageOps.supportsSystemTrash
   val wasScanning = state is DuplicateVideosUiState.Scanning
   val hasSelection = ((state as? DuplicateVideosUiState.Results)?.selectedCount ?: 0) > 0
   val handleBack: () -> Unit = {
-    viewModel.onScreenLeft()
-    if (wasScanning) viewModel.cancelScan()
-    backstack.removeLastOrNull()
+    // Never leave while a removal is in progress: the system prompt must stay on this screen.
+    if (!isDeleting) {
+      viewModel.onScreenLeft()
+      backstack.removeLastOrNull()
+    }
   }
   val dialogEligible =
     (state as? DuplicateVideosUiState.Results)?.canDelete == true && !isDeleting
 
-  BackHandler(enabled = wasScanning || hasSelection) { handleBack() }
+  BackHandler(enabled = wasScanning || hasSelection || isDeleting) { handleBack() }
 
   LaunchedEffect(dialogEligible) {
     if (!dialogEligible) showDeleteDialog = false
@@ -228,17 +254,16 @@ private fun DuplicateVideosContent() {
         onBack = handleBack,
         onRefresh = { viewModel.startScan() },
         refreshEnabled = scanPossible && !isDeleting,
+        backEnabled = !isDeleting,
       )
     },
   ) { padding ->
     Box(modifier = Modifier.fillMaxSize().padding(padding)) {
       when (val current = state) {
-        DuplicateVideosUiState.Loading ->
-          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
-          }
+        DuplicateVideosUiState.Loading -> LoadingContent()
 
-        DuplicateVideosUiState.Intro -> IntroContent(onScan = viewModel::startScan)
+        DuplicateVideosUiState.Intro ->
+          IntroContent(onScan = viewModel::startScan, moveToTrash = trashSupported)
 
         is DuplicateVideosUiState.Scanning ->
           ScanningContent(state = current, onCancel = viewModel::cancelScan)
@@ -254,6 +279,7 @@ private fun DuplicateVideosContent() {
               state = current,
               isDeleting = isDeleting,
               showThumbnails = showThumbnails,
+              moveToTrash = trashSupported,
               onToggleSelection = viewModel::toggleSelection,
               onDeleteClick = { showDeleteDialog = true },
             )
@@ -280,13 +306,47 @@ private fun DuplicateVideosContent() {
         itemType = "video",
         itemCount = selectedVideos.size,
         itemNames = selectedVideos.map { it.displayName },
+        isMoveToTrash = trashSupported,
       )
     }
   }
 }
 
 @Composable
-private fun IntroContent(onScan: () -> Unit) {
+private fun LoadingContent() {
+  Column(
+    modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.Center,
+  ) {
+    Surface(
+      modifier = Modifier.size(72.dp),
+      shape = RoundedCornerShape(24.dp),
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+      Icon(
+        imageVector = Icons.Filled.ContentCopy,
+        contentDescription = null,
+        modifier = Modifier.padding(20.dp),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+    Spacer(modifier = Modifier.height(16.dp))
+    Text(
+      text = "Checking saved results…",
+      style = MaterialTheme.typography.titleMedium,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onSurface,
+      textAlign = TextAlign.Center,
+    )
+  }
+}
+
+@Composable
+private fun IntroContent(
+  onScan: () -> Unit,
+  moveToTrash: Boolean,
+) {
   Column(
     modifier =
       Modifier
@@ -325,7 +385,12 @@ private fun IntroContent(onScan: () -> Unit) {
     )
     Spacer(modifier = Modifier.height(10.dp))
     Text(
-      text = "Nothing is deleted until you choose copies and confirm.",
+      text =
+        if (moveToTrash) {
+          "Copies are moved to Trash only after you choose and confirm."
+        } else {
+          "Nothing is deleted until you choose copies and confirm."
+        },
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       textAlign = TextAlign.Center,
@@ -402,11 +467,14 @@ private fun ResultsContent(
   state: DuplicateVideosUiState.Results,
   isDeleting: Boolean,
   showThumbnails: Boolean,
+  moveToTrash: Boolean,
   onToggleSelection: (String) -> Unit,
   onDeleteClick: () -> Unit,
 ) {
-  val potentialSavings = state.groups.sumOf { group -> group.videos.sumOf { it.size } - group.videos.maxOf { it.size } }
-  val extraCopies = state.groups.sumOf { it.videos.size - 1 }
+  val potentialSavings = state.groups.sumOf { group -> group.removableCopies(moveToTrash).bytes }
+  val extraCopies = state.groups.sumOf { group -> group.removableCopies(moveToTrash).count }
+  val hasUntrashableCopies =
+    moveToTrash && state.groups.any { group -> group.videos.any { it.uri.scheme != "content" } }
 
   Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
@@ -425,9 +493,13 @@ private fun ResultsContent(
           potentialSavingsBytes = potentialSavings,
           groupCount = state.groups.size,
           extraCopies = extraCopies,
+          moveToTrash = moveToTrash,
         )
       }
-      item(key = "helper") { SelectionHelper() }
+      item(key = "helper") { SelectionHelper(moveToTrash = moveToTrash) }
+      if (hasUntrashableCopies) {
+        item(key = "untrashable") { UntrashableNotice() }
+      }
       if (state.skippedCount > 0) {
         item(key = "skipped") { SkippedNotice(state.skippedCount) }
       }
@@ -436,6 +508,7 @@ private fun ResultsContent(
           group = group,
           selectedPaths = state.selectedPaths,
           showThumbnails = showThumbnails,
+          moveToTrash = moveToTrash,
           onToggleSelection = onToggleSelection,
         )
       }
@@ -444,6 +517,7 @@ private fun ResultsContent(
     BottomActionBar(
       state = state,
       isDeleting = isDeleting,
+      moveToTrash = moveToTrash,
       onClick = onDeleteClick,
       modifier =
         Modifier
@@ -458,6 +532,7 @@ private fun SummaryCard(
   potentialSavingsBytes: Long,
   groupCount: Int,
   extraCopies: Int,
+  moveToTrash: Boolean,
 ) {
   val colors = MaterialTheme.colorScheme
   val gradient = Brush.linearGradient(listOf(colors.primaryContainer, colors.surfaceContainerHigh))
@@ -513,7 +588,12 @@ private fun SummaryCard(
           }
           Spacer(modifier = Modifier.height(4.dp))
           Text(
-            text = "Free up to ${MediaFormatUtils.formatFileSize(potentialSavingsBytes)}",
+            text =
+              when {
+                moveToTrash && potentialSavingsBytes <= 0L -> "No trashable copies"
+                moveToTrash -> "Trash up to ${MediaFormatUtils.formatFileSize(potentialSavingsBytes)}"
+                else -> "Free up to ${MediaFormatUtils.formatFileSize(potentialSavingsBytes)}"
+              },
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
             color = colors.onPrimaryContainer,
@@ -531,7 +611,7 @@ private fun SummaryCard(
 }
 
 @Composable
-private fun SelectionHelper() {
+private fun SelectionHelper(moveToTrash: Boolean) {
   Row(
     modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
     verticalAlignment = Alignment.Top,
@@ -544,11 +624,37 @@ private fun SelectionHelper() {
     )
     Spacer(modifier = Modifier.width(6.dp))
     Text(
-      text = "Select the copies to remove · at least one copy per group stays",
+      text =
+        if (moveToTrash) {
+          "Select the copies to move to Trash · at least one copy per group stays"
+        } else {
+          "Select the copies to remove · at least one copy per group stays"
+        },
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.weight(1f),
     )
+  }
+}
+
+@Composable
+private fun UntrashableNotice() {
+  Surface(
+    shape = RoundedCornerShape(14.dp),
+    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
+      Spacer(modifier = Modifier.width(8.dp))
+      Text(
+        text = "Some copies aren't in the media library and can't be moved to Trash.",
+        style = MaterialTheme.typography.bodySmall,
+      )
+    }
   }
 }
 
@@ -583,11 +689,13 @@ private fun DuplicateGroupCard(
   group: DuplicateGroupUi,
   selectedPaths: Set<String>,
   showThumbnails: Boolean,
+  moveToTrash: Boolean,
   onToggleSelection: (String) -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
+  val accentColor = if (moveToTrash) colors.primary else colors.error
   val selectedCount = group.videos.count { it.path in selectedPaths }
-  val potentialBytes = group.videos.sumOf { it.size } - group.videos.maxOf { it.size }
+  val potentialBytes = group.removableCopies(moveToTrash).bytes
   val thumbnail by rememberDuplicateThumbnail(group.videos.first(), showThumbnails)
   val resolution = group.videos.first().resolution.takeIf { it.isNotBlank() && it != "--" }
   val subtitle =
@@ -629,16 +737,18 @@ private fun DuplicateGroupCard(
           shape = RoundedCornerShape(50),
           color =
             if (selectedCount > 0) {
-              colors.error.copy(alpha = 0.14f)
+              accentColor.copy(alpha = 0.14f)
             } else {
               colors.primaryContainer.copy(alpha = 0.55f)
             },
-          contentColor = if (selectedCount > 0) colors.error else colors.onPrimaryContainer,
+          contentColor = if (selectedCount > 0) accentColor else colors.onPrimaryContainer,
         ) {
           Text(
             text =
               if (selectedCount > 0) {
                 "$selectedCount selected"
+              } else if (moveToTrash && potentialBytes <= 0L) {
+                "Can't Trash"
               } else {
                 "Up to ${MediaFormatUtils.formatFileSize(potentialBytes)}"
               },
@@ -661,6 +771,7 @@ private fun DuplicateGroupCard(
           video = video,
           thumbnail = thumbnail,
           isSelected = video.path in selectedPaths,
+          moveToTrash = moveToTrash,
           onToggleSelection = { onToggleSelection(video.path) },
         )
       }
@@ -673,15 +784,18 @@ private fun DuplicateVideoRow(
   video: Video,
   thumbnail: Bitmap?,
   isSelected: Boolean,
+  moveToTrash: Boolean,
   onToggleSelection: () -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
   val folderName = video.bucketDisplayName.ifBlank { "Unknown folder" }
+  val accentColor = if (moveToTrash) colors.primary else colors.error
+  val canMoveToTrash = video.uri.scheme == "content"
   Row(
     modifier =
       Modifier
         .fillMaxWidth()
-        .background(if (isSelected) colors.error.copy(alpha = 0.08f) else Color.Transparent)
+        .background(if (isSelected) accentColor.copy(alpha = 0.08f) else Color.Transparent)
         .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
     verticalAlignment = Alignment.Top,
   ) {
@@ -716,6 +830,8 @@ private fun DuplicateVideoRow(
           videoName = video.displayName,
           folderName = folderName,
           checked = isSelected,
+          moveToTrash = moveToTrash,
+          enabled = !moveToTrash || canMoveToTrash,
           onCheckedChange = onToggleSelection,
         )
       }
@@ -728,16 +844,33 @@ private fun RemoveToggle(
   videoName: String,
   folderName: String,
   checked: Boolean,
+  moveToTrash: Boolean,
+  enabled: Boolean,
   onCheckedChange: () -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
+  val accentColor = if (moveToTrash) colors.primary else colors.error
+  val onAccentColor = if (moveToTrash) colors.onPrimary else colors.onError
+  val description =
+    when {
+      !enabled -> "$videoName from $folderName isn't in the media library and can't be moved to Trash"
+      moveToTrash -> "Move $videoName from $folderName to Trash"
+      else -> "Remove $videoName from $folderName"
+    }
+  val label =
+    when {
+      !enabled -> "Can't Trash"
+      moveToTrash -> "Trash"
+      else -> "Remove"
+    }
   Row(
     modifier =
       Modifier
         .clip(RoundedCornerShape(8.dp))
-        .semantics { contentDescription = "Remove $videoName from $folderName" }
+        .semantics { contentDescription = description }
         .toggleable(
           value = checked,
+          enabled = enabled,
           role = Role.Checkbox,
           onValueChange = { onCheckedChange() },
         ),
@@ -746,19 +879,25 @@ private fun RemoveToggle(
     Checkbox(
       checked = checked,
       onCheckedChange = null,
+      enabled = enabled,
       modifier = Modifier.clearAndSetSemantics {},
       colors =
         CheckboxDefaults.colors(
-          checkedColor = colors.error,
+          checkedColor = accentColor,
           uncheckedColor = colors.onSurfaceVariant,
-          checkmarkColor = colors.onError,
+          checkmarkColor = onAccentColor,
         ),
     )
     Text(
-      text = "Remove",
+      text = label,
       style = MaterialTheme.typography.labelMedium,
       fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
-      color = if (checked) colors.error else colors.onSurfaceVariant,
+      color =
+        when {
+          checked -> accentColor
+          !enabled -> colors.onSurfaceVariant.copy(alpha = 0.5f)
+          else -> colors.onSurfaceVariant
+        },
       modifier = Modifier.clearAndSetSemantics {},
     )
   }
@@ -835,6 +974,7 @@ private fun DuplicateThumbnail(
 private fun BottomActionBar(
   state: DuplicateVideosUiState.Results,
   isDeleting: Boolean,
+  moveToTrash: Boolean,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -843,7 +983,7 @@ private fun BottomActionBar(
   val mainText = if (hasSelection) MediaFormatUtils.formatFileSize(state.selectedBytes) else "Select copies"
   val subText =
     when {
-      isDeleting -> "Deleting copies…"
+      isDeleting -> if (moveToTrash) "Moving to Trash…" else "Deleting copies…"
       state.keepRuleViolated -> "Keep 1 per group"
       !hasSelection -> "Nothing selected"
       state.selectedCount == 1 -> "1 copy selected"
@@ -851,11 +991,16 @@ private fun BottomActionBar(
     }
   val deleteLabel =
     when {
+      moveToTrash && !hasSelection -> "Move to Trash"
+      moveToTrash && state.selectedCount == 1 -> "Trash 1 copy"
+      moveToTrash -> "Trash ${state.selectedCount} copies"
       !hasSelection -> "Delete copies"
       state.selectedCount == 1 -> "Delete 1 copy"
       else -> "Delete ${state.selectedCount} copies"
     }
   val warningColor = state.keepRuleViolated && !isDeleting
+  val accentColor = if (moveToTrash) colors.primary else colors.error
+  val onAccentColor = if (moveToTrash) colors.onPrimary else colors.onError
 
   Surface(
     modifier = modifier.fillMaxWidth(),
@@ -873,13 +1018,13 @@ private fun BottomActionBar(
           Modifier
             .size(38.dp)
             .clip(RoundedCornerShape(13.dp))
-            .background(colors.error.copy(alpha = 0.12f)),
+            .background(accentColor.copy(alpha = 0.12f)),
         contentAlignment = Alignment.Center,
       ) {
         Icon(
           imageVector = Icons.Filled.Delete,
           contentDescription = null,
-          tint = colors.error,
+          tint = accentColor,
           modifier = Modifier.size(20.dp),
         )
       }
@@ -907,13 +1052,14 @@ private fun BottomActionBar(
         shape = RoundedCornerShape(16.dp),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
         modifier = Modifier.height(48.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
+        colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = onAccentColor),
       ) {
         if (isDeleting) {
-          CircularProgressIndicator(
-            modifier = Modifier.size(16.dp),
-            strokeWidth = 2.dp,
-            color = colors.onError,
+          Text(
+            text = if (moveToTrash) "Moving…" else "Deleting…",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
           )
         } else {
           Text(

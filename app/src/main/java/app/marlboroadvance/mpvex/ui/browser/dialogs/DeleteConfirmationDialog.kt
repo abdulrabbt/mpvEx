@@ -31,6 +31,7 @@ fun DeleteConfirmationDialog(
   itemType: String,
   itemCount: Int,
   itemNames: List<String> = emptyList(),
+  isMoveToTrash: Boolean = false,
 ) {
   if (!isOpen) return
 
@@ -40,7 +41,7 @@ fun DeleteConfirmationDialog(
     onDismissRequest = onDismiss,
     title = {
       Text(
-        text = "Delete $itemCount $itemText?",
+        text = if (isMoveToTrash) "Move $itemCount $itemText to Trash?" else "Delete $itemCount $itemText?",
         style = MaterialTheme.typography.headlineMedium,
         fontWeight = FontWeight.Bold,
       )
@@ -52,16 +53,31 @@ fun DeleteConfirmationDialog(
         Card(
           colors =
             CardDefaults.cardColors(
-              containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+              containerColor =
+                if (isMoveToTrash) {
+                  MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                } else {
+                  MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                },
             ),
           shape = MaterialTheme.shapes.extraLarge,
           modifier = Modifier.fillMaxWidth(),
         ) {
           Text(
-            text = "This action cannot be undone. The selected item${if (itemCount == 1) "" else "s"} will be permanently deleted.",
+            text =
+              if (isMoveToTrash) {
+                "The selected item${if (itemCount == 1) "" else "s"} will be moved to the system Trash and can be restored from there until the Trash is emptied."
+              } else {
+                "This action cannot be undone. The selected item${if (itemCount == 1) "" else "s"} will be permanently deleted."
+              },
             style = MaterialTheme.typography.bodyLarge,
             fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onErrorContainer,
+            color =
+              if (isMoveToTrash) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+              } else {
+                MaterialTheme.colorScheme.onErrorContainer
+              },
             modifier = Modifier.padding(16.dp),
           )
         }
@@ -119,13 +135,15 @@ fun DeleteConfirmationDialog(
         },
         colors =
           ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.error,
-            contentColor = MaterialTheme.colorScheme.onError,
+            containerColor =
+              if (isMoveToTrash) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+            contentColor =
+              if (isMoveToTrash) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onError,
           ),
         shape = MaterialTheme.shapes.extraLarge,
       ) {
         Text(
-          text = "Delete",
+          text = if (isMoveToTrash) "Move to Trash" else "Delete",
           fontWeight = FontWeight.Bold,
         )
       }

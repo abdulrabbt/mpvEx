@@ -1,8 +1,11 @@
 package app.marlboroadvance.mpvex.repository
 
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
+import androidx.annotation.RequiresApi
 import app.marlboroadvance.mpvex.database.dao.VideoFingerprintDao
 import app.marlboroadvance.mpvex.database.entities.VideoFingerprintEntity
 import app.marlboroadvance.mpvex.domain.duplicates.DuplicateDeletionValidation
@@ -117,25 +120,47 @@ class DuplicateVideoRepository(
     }
 
   /**
-   * Revalidates the selected copies against the current library and fingerprint cache
-   * immediately before deletion. Returns fresh [Video] objects only when every copy in
-   * each selected group is unchanged and at least one unselected copy still remains.
+   * Revalidates the selected groups by re-resolving each copy's current file/MediaStore row
+   * immediately before removal. Only copies belonging to touched groups are checked, avoiding
+   * a full library rescan. Returns fresh [Video] objects only when every copy in each selected
+   * group still has the same path, metadata, and valid fingerprint, and at least one unselected
+   * copy still remains.
    */
   suspend fun prepareDeletion(
     selectedPaths: Set<String>,
     matches: List<DuplicateMatch>,
+    videosByPath: Map<String, Video>,
   ): DuplicateDeletionPreparation =
     withContext(Dispatchers.IO) {
-      val freshVideosByPath = loadVideos().associateBy { it.path }
+      val relatedCopies =
+        matches
+          .filter { match -> match.copies.any { it.path in selectedPaths } }
+          .flatMap { it.copies }
+      val freshCopiesByPath = mutableMapOf<String, FreshCopy>()
+      for (copy in relatedCopies) {
+        val video = videosByPath[copy.path] ?: continue
+        val fresh =
+          try {
+            freshCopyForDeletion(video)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            Log.w(TAG, "Could not verify ${copy.path}", e)
+            null
+          }
+        if (fresh != null) freshCopiesByPath[copy.path] = fresh
+      }
       val freshFilesByPath =
-        freshVideosByPath.mapValues { (_, video) ->
-          DuplicateFile(path = video.path, size = video.size, dateModified = video.dateModified)
+        freshCopiesByPath.mapValues { (path, fresh) ->
+          DuplicateFile(path = path, size = fresh.size, dateModified = fresh.dateModified)
         }
       val cached = fingerprintDao.getAll().associateBy { it.path }
       val verifiedFiles =
-        freshFilesByPath.filterValues { file ->
-          cached[file.path]?.isValidFor(freshVideosByPath.getValue(file.path)) == true
-        }
+        freshCopiesByPath
+          .filter { entry -> cached[entry.key]?.isValidFor(entry.value.video) == true }
+          .mapValues { entry ->
+            DuplicateFile(path = entry.key, size = entry.value.size, dateModified = entry.value.dateModified)
+          }
 
       when (
         val validation =
@@ -147,7 +172,9 @@ class DuplicateVideoRepository(
           )
       ) {
         is DuplicateDeletionValidation.Valid ->
-          DuplicateDeletionPreparation.Ready(validation.selectedPaths.mapNotNull { freshVideosByPath[it] })
+          DuplicateDeletionPreparation.Ready(
+            validation.selectedPaths.mapNotNull { freshCopiesByPath[it]?.video },
+          )
 
         DuplicateDeletionValidation.Stale ->
           DuplicateDeletionPreparation.NeedsRefresh("Files changed since the scan. Refreshing…")
@@ -257,6 +284,91 @@ class DuplicateVideoRepository(
     val file = File(video.path)
     return if (file.exists()) file.length() to (file.lastModified() / 1000L) else null
   }
+
+  private data class FreshCopy(
+    val video: Video,
+    val size: Long,
+    val dateModified: Long,
+  )
+
+  private data class FreshRow(
+    val data: String?,
+    val size: Long,
+    val dateModified: Long,
+    val id: Long,
+    val volumeName: String?,
+  )
+
+  /**
+   * Re-reads a copy's current metadata immediately before removal. For content URIs this
+   * re-resolves the MediaStore row, requires its DATA to still match the scanned path, opens
+   * the content to reject stale provider rows, and returns a volume-specific URI for system
+   * Trash. For file URIs it stats the file directly.
+   */
+  private fun freshCopyForDeletion(video: Video): FreshCopy? {
+    if (video.uri.scheme != "content") {
+      val file = File(video.path)
+      if (!file.exists()) return null
+      val size = file.length()
+      val modified = file.lastModified() / 1000L
+      return FreshCopy(video.copy(size = size, dateModified = modified), size, modified)
+    }
+
+    val projection =
+      buildList {
+        add(MediaStore.Video.Media.DATA)
+        add(MediaStore.Video.Media.SIZE)
+        add(MediaStore.Video.Media.DATE_MODIFIED)
+        add(MediaStore.Video.Media._ID)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          add(MediaStore.Video.Media.VOLUME_NAME)
+        }
+      }.toTypedArray()
+    val row =
+      context.contentResolver.query(video.uri, projection, null, null, null)?.use { cursor ->
+        if (!cursor.moveToFirst()) return@use null
+        FreshRow(
+          data = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)),
+          size = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)),
+          dateModified = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)),
+          id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)),
+          volumeName =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Video.Media.VOLUME_NAME))
+            } else {
+              null
+            },
+        )
+      } ?: return null
+    if (row.data != video.path) {
+      Log.w(TAG, "Path changed since scan: ${video.path} -> ${row.data}")
+      return null
+    }
+
+    val descriptor = context.contentResolver.openAssetFileDescriptor(video.uri, "r") ?: return null
+    val actualSize =
+      descriptor.use { afd ->
+        val length = afd.length
+        if (length >= 0L) length else afd.parcelFileDescriptor.statSize
+      }
+    if (actualSize < 0L || actualSize != row.size) return null
+
+    val freshUri =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        contentUriForVolume(row.volumeName, row.id) ?: video.uri
+      } else {
+        video.uri
+      }
+    return FreshCopy(
+      video = video.copy(uri = freshUri, size = row.size, dateModified = row.dateModified),
+      size = row.size,
+      dateModified = row.dateModified,
+    )
+  }
+
+  @RequiresApi(Build.VERSION_CODES.R)
+  private fun contentUriForVolume(volumeName: String?, id: Long): Uri? =
+    volumeName?.takeIf { it.isNotBlank() }?.let { MediaStore.Video.Media.getContentUri(it, id) }
 
   private suspend fun loadVideos(): List<Video> {
     val blacklist = foldersPreferences.blacklistedFolders.get()

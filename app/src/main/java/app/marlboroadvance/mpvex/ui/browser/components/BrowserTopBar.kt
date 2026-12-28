@@ -104,6 +104,7 @@ fun BrowserTopBar(
   onCancelSelection: () -> Unit,
   modifier: Modifier = Modifier,
   onBackClick: (() -> Unit)? = null,
+  backEnabled: Boolean = true,
   onSortClick: (() -> Unit)? = null,
   onSearchClick: (() -> Unit)? = null,
   onSettingsClick: (() -> Unit)? = null,
@@ -145,6 +146,7 @@ fun BrowserTopBar(
     NormalTopBar(
       title = title,
       onBackClick = onBackClick,
+      backEnabled = backEnabled,
       onSortClick = onSortClick,
       onSearchClick = onSearchClick,
       onSettingsClick = onSettingsClick,
@@ -163,6 +165,7 @@ fun BrowserTopBar(
 private fun NormalTopBar(
   title: String,
   onBackClick: (() -> Unit)?,
+  backEnabled: Boolean,
   onSortClick: (() -> Unit)?,
   onSearchClick: (() -> Unit)?,
   onSettingsClick: (() -> Unit)?,
@@ -262,13 +265,19 @@ private fun NormalTopBar(
       if (onBackClick != null) {
         IconButton(
           onClick = onBackClick,
+          enabled = backEnabled,
           modifier = Modifier.padding(horizontal = 2.dp),
         ) {
           Icon(
             Icons.AutoMirrored.Filled.ArrowBack,
             contentDescription = stringResource(R.string.back),
             modifier = Modifier.size(24.dp),
-            tint = MaterialTheme.colorScheme.secondary,
+            tint =
+              if (backEnabled) {
+                MaterialTheme.colorScheme.secondary
+              } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+              },
           )
         }
       }

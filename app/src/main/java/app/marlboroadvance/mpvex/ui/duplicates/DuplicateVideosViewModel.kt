@@ -81,7 +81,15 @@ class DuplicateVideosViewModel(
   private var loadJob: Job? = null
   @Volatile
   private var scanGeneration = 0
+  private var reloadGeneration = 0L
   private var scanRestoreState: DuplicateVideosUiState = DuplicateVideosUiState.Intro
+
+  /** Invalidates any in-flight cached reload so it cannot overwrite newer screen state. */
+  private fun invalidateReload() {
+    reloadGeneration++
+    loadJob?.cancel()
+    loadJob = null
+  }
 
   /**
    * Revalidates cached results whenever the screen is entered. The ViewModel is owned by
@@ -96,8 +104,13 @@ class DuplicateVideosViewModel(
     reloadCachedResults()
   }
 
-  /** Called when the user actually leaves the screen so a stale selection is not restored later. */
+  /**
+   * Called when the user actually leaves the screen: cancel an in-flight scan/reload and clear
+   * selection so it is not restored on a later visit.
+   */
   fun onScreenLeft() {
+    invalidateReload()
+    if (_uiState.value is DuplicateVideosUiState.Scanning) cancelScan()
     val state = _uiState.value
     if (state is DuplicateVideosUiState.Results && state.selectedPaths.isNotEmpty()) {
       _uiState.value = buildResultsState(emptySet())
@@ -113,7 +126,7 @@ class DuplicateVideosViewModel(
       return
     }
     val previousState = _uiState.value
-    loadJob?.cancel()
+    invalidateReload()
     val generation = ++scanGeneration
     scanRestoreState = previousState as? DuplicateVideosUiState.Results ?: DuplicateVideosUiState.Intro
     _uiState.value = DuplicateVideosUiState.Scanning(processed = 0, total = 0, currentName = null)
@@ -167,47 +180,79 @@ class DuplicateVideosViewModel(
     val state = _uiState.value as? DuplicateVideosUiState.Results ?: return
     if (!state.canDelete) return
     val selectedPaths = state.selectedPaths
+    if (
+      StorageOps.supportsSystemTrash &&
+        selectedPaths.any { currentVideos[it]?.uri?.scheme != "content" }
+    ) {
+      sendMessage("Some copies aren't in the media library and can't be moved to Trash")
+      return
+    }
 
+    invalidateReload()
     _isDeleting.value = true
     viewModelScope.launch {
       var needsRefresh = false
       try {
-        when (val preparation = repository.prepareDeletion(selectedPaths, currentMatches)) {
+        when (val preparation = repository.prepareDeletion(selectedPaths, currentMatches, currentVideos)) {
           is DuplicateDeletionPreparation.NeedsRefresh -> {
             needsRefresh = true
             sendMessage(preparation.message)
           }
 
           is DuplicateDeletionPreparation.Ready -> {
-            val result = StorageOps.deleteVideosWithResult(getApplication(), preparation.videos)
-            val deletedVideos = result.deletedVideos
-            if (deletedVideos.isEmpty()) {
-              sendMessage("Couldn't delete the selected copies")
+            val moveToTrash = StorageOps.supportsSystemTrash
+            val result =
+              StorageOps.removeVideosWithResult(
+                context = getApplication(),
+                videos = preparation.videos,
+                moveToTrash = moveToTrash,
+              )
+            val removedVideos = result.removedVideos
+            if (removedVideos.isEmpty()) {
+              sendMessage(
+                when {
+                  result.cancelled -> "Move to Trash cancelled"
+                  moveToTrash -> "Couldn't move the selected copies to Trash"
+                  else -> "Couldn't delete the selected copies"
+                },
+              )
               return@launch
             }
 
-            val deletedPaths = deletedVideos.mapTo(mutableSetOf()) { it.path }
-            updateAfterDeletion(deletedPaths, selectedPaths)
+            val removedPaths = removedVideos.mapTo(mutableSetOf()) { it.path }
+            updateAfterDeletion(removedPaths, selectedPaths)
 
-            val freedBytes = deletedVideos.sumOf { it.size }
-            val freedText = MediaFormatUtils.formatFileSize(freedBytes)
+            val copyLabel = if (removedVideos.size == 1) "copy" else "copies"
             if (result.failedVideos.isEmpty()) {
-              val copyLabel = if (deletedVideos.size == 1) "copy" else "copies"
-              sendMessage("Deleted ${deletedVideos.size} $copyLabel · freed $freedText")
+              if (moveToTrash) {
+                sendMessage("Moved ${removedVideos.size} $copyLabel to Trash")
+              } else {
+                val freedText = MediaFormatUtils.formatFileSize(removedVideos.sumOf { it.size })
+                sendMessage("Deleted ${removedVideos.size} $copyLabel · freed $freedText")
+              }
             } else {
-              sendMessage(
-                "Deleted ${deletedVideos.size} of ${preparation.videos.size} copies · freed $freedText",
-              )
+              if (moveToTrash) {
+                sendMessage("Moved ${removedVideos.size} of ${preparation.videos.size} copies to Trash")
+              } else {
+                val freedText = MediaFormatUtils.formatFileSize(removedVideos.sumOf { it.size })
+                sendMessage("Deleted ${removedVideos.size} of ${preparation.videos.size} copies · freed $freedText")
+              }
             }
 
-            deleteFingerprintsSafely(deletedPaths)
+            deleteFingerprintsSafely(removedPaths)
           }
         }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.e(TAG, "Failed to delete duplicate copies", e)
-        sendMessage("Couldn't delete the selected copies")
+        Log.e(TAG, "Failed to remove duplicate copies", e)
+        sendMessage(
+          if (StorageOps.supportsSystemTrash) {
+            "Couldn't move the selected copies to Trash"
+          } else {
+            "Couldn't delete the selected copies"
+          },
+        )
       } finally {
         _isDeleting.value = false
       }
@@ -219,33 +264,46 @@ class DuplicateVideosViewModel(
 
   private fun reloadCachedResults(preserveSelection: Boolean = true) {
     if (_isDeleting.value || _uiState.value is DuplicateVideosUiState.Scanning) return
-    val previousState = _uiState.value
-    val previousResults = previousState as? DuplicateVideosUiState.Results
-    val selectionToKeep =
-      if (preserveSelection && previousResults != null) previousResults.selectedPaths else emptySet()
+    val previousResults = _uiState.value as? DuplicateVideosUiState.Results
+    val generation = ++reloadGeneration
     loadJob?.cancel()
-    _uiState.value = DuplicateVideosUiState.Loading
+    if (previousResults == null) {
+      _uiState.value = DuplicateVideosUiState.Loading
+    } else if (!preserveSelection) {
+      // Drop stale selection immediately; removal validity is rechecked before anything runs.
+      _uiState.value = buildResultsState(emptySet())
+    }
     loadJob =
       viewModelScope.launch {
         try {
           val cached = repository.loadCachedLibrary()
+          if (generation != reloadGeneration || _isDeleting.value) return@launch
           if (cached == null) {
             // A previous session with skipped files can never become fully cached. Keep its
-            // results (and skipped notice) on rotation/resume instead of dropping to Intro.
-            _uiState.value =
-              if (preserveSelection && previousResults != null && previousResults.skippedCount > 0) {
-                previousResults
-              } else {
-                DuplicateVideosUiState.Intro
-              }
+            // results (and skipped notice) instead of dropping to Intro.
+            if (previousResults == null || previousResults.skippedCount == 0) {
+              _uiState.value = DuplicateVideosUiState.Intro
+            }
           } else {
+            // Read selection at apply time so toggles made during the refresh are preserved.
+            val selectionToKeep =
+              if (preserveSelection) {
+                (_uiState.value as? DuplicateVideosUiState.Results)?.selectedPaths ?: emptySet()
+              } else {
+                emptySet()
+              }
             applyLibrary(cached, selectionToKeep)
           }
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
           Log.e(TAG, "Could not load duplicate videos", e)
-          _uiState.value = DuplicateVideosUiState.Error("Couldn't load videos. Try again.")
+          if (generation != reloadGeneration || _isDeleting.value) return@launch
+          if (_uiState.value is DuplicateVideosUiState.Results) {
+            sendMessage("Couldn't refresh duplicate results")
+          } else {
+            _uiState.value = DuplicateVideosUiState.Error("Couldn't load videos. Try again.")
+          }
         }
       }
   }
@@ -298,8 +356,16 @@ class DuplicateVideosViewModel(
     }
 
   private fun buildResultsState(selectedPaths: Set<String>): DuplicateVideosUiState.Results {
-    val existingPaths = currentGroups.flatMap { group -> group.videos.map { it.path } }.toSet()
-    val validSelection = selectedPaths.filterTo(LinkedHashSet()) { it in existingPaths }
+    val trashMode = StorageOps.supportsSystemTrash
+    val selectablePaths =
+      currentGroups
+        .flatMap { group ->
+          group.videos
+            .filter { !trashMode || it.uri.scheme == "content" }
+            .map { it.path }
+        }
+        .toSet()
+    val validSelection = selectedPaths.filterTo(LinkedHashSet()) { it in selectablePaths }
     val summary = DuplicateSelection.summarize(currentMatches, validSelection)
     return DuplicateVideosUiState.Results(
       groups = currentGroups,

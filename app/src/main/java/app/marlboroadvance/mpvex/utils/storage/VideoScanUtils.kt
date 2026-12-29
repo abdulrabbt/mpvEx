@@ -54,20 +54,20 @@ object VideoScanUtils {
     
     /**
      * Get every video from shared storage in one MediaStore query.
-     */
-    suspend fun getAllVideos(context: Context): List<Video> = withContext(Dispatchers.IO) {
-        val videosMap = mutableMapOf<String, Video>()
-        scanVideosFromMediaStore(context, null, videosMap)
-        videosMap.values.toList()
-    }
-
-    /**
-     * Same as [getAllVideos], but lets MediaStore query failures propagate so callers that
+     * When [propagateErrors] is true, MediaStore query failures propagate so callers that
      * must not present a failed query as an empty library can show an error instead.
      */
-    suspend fun getAllVideosStrict(context: Context): List<Video> = withContext(Dispatchers.IO) {
+    suspend fun getAllVideos(
+        context: Context,
+        propagateErrors: Boolean = false,
+    ): List<Video> = withContext(Dispatchers.IO) {
         val videosMap = mutableMapOf<String, Video>()
-        scanVideosFromMediaStore(context, null, videosMap, throwOnQueryError = true)
+        scanVideosFromMediaStore(
+            context,
+            null,
+            videosMap,
+            throwOnQueryError = propagateErrors,
+        )
         videosMap.values.toList()
     }
 

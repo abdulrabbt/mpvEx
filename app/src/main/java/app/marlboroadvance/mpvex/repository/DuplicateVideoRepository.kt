@@ -65,9 +65,8 @@ class DuplicateVideoRepository(
       val cached = fingerprintDao.getAll().associateBy { it.path }
       val digests = buildMap {
         for (candidate in candidates) {
-          val video = videosByPath[candidate.path] ?: continue
           val entry = cached[candidate.path] ?: continue
-          if (entry.isValidFor(video)) put(candidate.path, entry.sha256)
+          if (entry.isValidFor(videosByPath.getValue(candidate.path))) put(candidate.path, entry.sha256)
         }
       }
       if (digests.size != candidates.size) return@withContext null
@@ -96,7 +95,7 @@ class DuplicateVideoRepository(
 
       val digests = ConcurrentHashMap<String, String>()
       for (candidate in candidates) {
-        val video = videosByPath[candidate.path] ?: continue
+        val video = videosByPath.getValue(candidate.path)
         cached[candidate.path]?.takeIf { it.isValidFor(video) }?.let { digests[candidate.path] = it.sha256 }
       }
 
@@ -136,7 +135,7 @@ class DuplicateVideoRepository(
         matches
           .filter { match -> match.copies.any { it.path in selectedPaths } }
           .flatMap { it.copies }
-      val freshCopiesByPath = mutableMapOf<String, FreshCopy>()
+      val freshCopiesByPath = mutableMapOf<String, Video>()
       for (copy in relatedCopies) {
         val video = videosByPath[copy.path] ?: continue
         val fresh =
@@ -151,13 +150,13 @@ class DuplicateVideoRepository(
         if (fresh != null) freshCopiesByPath[copy.path] = fresh
       }
       val freshFilesByPath =
-        freshCopiesByPath.mapValues { (path, fresh) ->
-          DuplicateFile(path = path, size = fresh.size, dateModified = fresh.dateModified)
+        freshCopiesByPath.mapValues { (path, video) ->
+          DuplicateFile(path = path, size = video.size, dateModified = video.dateModified)
         }
       val cached = fingerprintDao.getAll().associateBy { it.path }
       val verifiedFiles =
         freshCopiesByPath
-          .filter { entry -> cached[entry.key]?.isValidFor(entry.value.video) == true }
+          .filter { entry -> cached[entry.key]?.isValidFor(entry.value) == true }
           .mapValues { entry ->
             DuplicateFile(path = entry.key, size = entry.value.size, dateModified = entry.value.dateModified)
           }
@@ -173,7 +172,7 @@ class DuplicateVideoRepository(
       ) {
         is DuplicateDeletionValidation.Valid ->
           DuplicateDeletionPreparation.Ready(
-            validation.selectedPaths.mapNotNull { freshCopiesByPath[it]?.video },
+            validation.selectedPaths.mapNotNull { freshCopiesByPath[it] },
           )
 
         DuplicateDeletionValidation.Stale ->
@@ -207,10 +206,10 @@ class DuplicateVideoRepository(
             val index = nextIndex.getAndIncrement()
             if (index >= total) break
             val candidate = missing[index]
-            val video = videosByPath[candidate.path]
-            val digest = video?.let { hashVideo(it) }
+            val video = videosByPath.getValue(candidate.path)
+            val digest = hashVideo(video)
 
-            if (video == null || digest == null) {
+            if (digest == null) {
               skipped.incrementAndGet()
             } else {
               digests[candidate.path] = digest
@@ -221,7 +220,6 @@ class DuplicateVideoRepository(
                   dateModified = video.dateModified,
                   sha256 = digest,
                   algorithmVersion = ALGORITHM_VERSION,
-                  computedAt = System.currentTimeMillis(),
                 ),
               )
             }
@@ -232,7 +230,7 @@ class DuplicateVideoRepository(
                 DuplicateScanProgress(
                   processed = completed,
                   total = total,
-                  currentName = video?.displayName,
+                  currentName = video.displayName,
                 ),
               )
             }
@@ -285,12 +283,6 @@ class DuplicateVideoRepository(
     return if (file.exists()) file.length() to (file.lastModified() / 1000L) else null
   }
 
-  private data class FreshCopy(
-    val video: Video,
-    val size: Long,
-    val dateModified: Long,
-  )
-
   private data class FreshRow(
     val data: String?,
     val size: Long,
@@ -305,13 +297,13 @@ class DuplicateVideoRepository(
    * the content to reject stale provider rows, and returns a volume-specific URI for system
    * Trash. For file URIs it stats the file directly.
    */
-  private fun freshCopyForDeletion(video: Video): FreshCopy? {
+  private fun freshCopyForDeletion(video: Video): Video? {
     if (video.uri.scheme != "content") {
       val file = File(video.path)
       if (!file.exists()) return null
       val size = file.length()
       val modified = file.lastModified() / 1000L
-      return FreshCopy(video.copy(size = size, dateModified = modified), size, modified)
+      return video.copy(size = size, dateModified = modified)
     }
 
     val projection =
@@ -359,11 +351,7 @@ class DuplicateVideoRepository(
       } else {
         video.uri
       }
-    return FreshCopy(
-      video = video.copy(uri = freshUri, size = row.size, dateModified = row.dateModified),
-      size = row.size,
-      dateModified = row.dateModified,
-    )
+    return video.copy(uri = freshUri, size = row.size, dateModified = row.dateModified)
   }
 
   @RequiresApi(Build.VERSION_CODES.R)
@@ -373,7 +361,7 @@ class DuplicateVideoRepository(
   private suspend fun loadVideos(): List<Video> {
     val blacklist = foldersPreferences.blacklistedFolders.get()
     return MediaFileRepository
-      .getAllVideosStrict(context)
+      .getAllVideos(context, propagateErrors = true)
       .asSequence()
       .filter { it.path.isNotBlank() && it.bucketId !in blacklist }
       .distinctBy { it.path }

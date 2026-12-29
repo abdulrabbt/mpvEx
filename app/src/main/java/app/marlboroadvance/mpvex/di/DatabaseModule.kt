@@ -462,7 +462,6 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
           `dateModified` INTEGER NOT NULL,
           `sha256` TEXT NOT NULL,
           `algorithmVersion` INTEGER NOT NULL,
-          `computedAt` INTEGER NOT NULL,
           PRIMARY KEY(`path`)
         )
         """.trimIndent(),

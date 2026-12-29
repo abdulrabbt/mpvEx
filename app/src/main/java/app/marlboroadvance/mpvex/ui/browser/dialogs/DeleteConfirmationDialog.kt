@@ -31,7 +31,6 @@ fun DeleteConfirmationDialog(
   itemType: String,
   itemCount: Int,
   itemNames: List<String> = emptyList(),
-  isMoveToTrash: Boolean = false,
 ) {
   if (!isOpen) return
 
@@ -41,84 +40,77 @@ fun DeleteConfirmationDialog(
     onDismissRequest = onDismiss,
     title = {
       Text(
-        text = if (isMoveToTrash) "Move $itemCount $itemText to Trash?" else "Delete $itemCount $itemText?",
+        text = "Delete $itemCount $itemText?",
         style = MaterialTheme.typography.headlineMedium,
         fontWeight = FontWeight.Bold,
       )
     },
-    // Trash mode only needs the title count; the permanent-delete dialog keeps its
-    // destructive warning and selected filenames.
-    text =
-      if (isMoveToTrash) {
-        null
-      } else {
-        {
-          Column(
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+    text = {
+      Column(
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+      ) {
+        Card(
+          colors =
+            CardDefaults.cardColors(
+              containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+            ),
+          shape = MaterialTheme.shapes.extraLarge,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text = "This action cannot be undone. The selected item${if (itemCount == 1) "" else "s"} will be permanently deleted.",
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.padding(16.dp),
+          )
+        }
+
+        if (itemNames.isNotEmpty()) {
+          Card(
+            colors =
+              CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+              ),
+            shape = MaterialTheme.shapes.extraLarge,
+            modifier = Modifier.fillMaxWidth(),
           ) {
-            Card(
-              colors =
-                CardDefaults.cardColors(
-                  containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                ),
-              shape = MaterialTheme.shapes.extraLarge,
-              modifier = Modifier.fillMaxWidth(),
+            Column(
+              modifier = Modifier.padding(16.dp),
             ) {
-              Text(
-                text = "This action cannot be undone. The selected item${if (itemCount == 1) "" else "s"} will be permanently deleted.",
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.padding(16.dp),
-              )
-            }
+              val scrollState = rememberScrollState()
 
-            if (itemNames.isNotEmpty()) {
-              Card(
-                colors =
-                  CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
-                  ),
-                shape = MaterialTheme.shapes.extraLarge,
-                modifier = Modifier.fillMaxWidth(),
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(max = 200.dp)
+                  .verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
               ) {
-                Column(
-                  modifier = Modifier.padding(16.dp),
-                ) {
-                  val scrollState = rememberScrollState()
-
-                  Column(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(max = 200.dp)
-                      .verticalScroll(scrollState),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                itemNames.forEachIndexed { index, name ->
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start,
                   ) {
-                    itemNames.forEachIndexed { index, name ->
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Start,
-                      ) {
-                        Text(
-                          text = "${index + 1}. ",
-                          style = MaterialTheme.typography.bodyLarge,
-                          color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                          text = name,
-                          style = MaterialTheme.typography.bodyLarge,
-                          color = MaterialTheme.colorScheme.onSurface,
-                          modifier = Modifier.weight(1f),
-                        )
-                      }
-                    }
+                    Text(
+                      text = "${index + 1}. ",
+                      style = MaterialTheme.typography.bodyLarge,
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                      text = name,
+                      style = MaterialTheme.typography.bodyLarge,
+                      color = MaterialTheme.colorScheme.onSurface,
+                      modifier = Modifier.weight(1f),
+                    )
                   }
                 }
               }
             }
           }
         }
-      },
+      }
+    },
     confirmButton = {
       Button(
         onClick = {
@@ -127,15 +119,13 @@ fun DeleteConfirmationDialog(
         },
         colors =
           ButtonDefaults.buttonColors(
-            containerColor =
-              if (isMoveToTrash) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-            contentColor =
-              if (isMoveToTrash) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onError,
+            containerColor = MaterialTheme.colorScheme.error,
+            contentColor = MaterialTheme.colorScheme.onError,
           ),
         shape = MaterialTheme.shapes.extraLarge,
       ) {
         Text(
-          text = if (isMoveToTrash) "Move to Trash" else "Delete",
+          text = "Delete",
           fontWeight = FontWeight.Bold,
         )
       }

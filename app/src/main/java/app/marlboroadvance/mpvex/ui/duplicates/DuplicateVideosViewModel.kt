@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -135,13 +136,18 @@ class DuplicateVideosViewModel(
       try {
         val library =
           repository.scan { progress ->
-            if (generation == scanGeneration && _uiState.value is DuplicateVideosUiState.Scanning) {
-              _uiState.value =
+            // Progress arrives on IO workers; update atomically so a concurrent Cancel/Back
+            // cannot be overwritten with a stale Scanning state.
+            _uiState.update { current ->
+              if (generation == scanGeneration && current is DuplicateVideosUiState.Scanning) {
                 DuplicateVideosUiState.Scanning(
                   processed = progress.processed,
                   total = progress.total,
                   currentName = progress.currentName,
                 )
+              } else {
+                current
+              }
             }
           }
         if (generation == scanGeneration) applyLibrary(library)
@@ -180,13 +186,6 @@ class DuplicateVideosViewModel(
     val state = _uiState.value as? DuplicateVideosUiState.Results ?: return
     if (!state.canDelete) return
     val selectedPaths = state.selectedPaths
-    if (
-      StorageOps.supportsSystemTrash &&
-        selectedPaths.any { currentVideos[it]?.uri?.scheme != "content" }
-    ) {
-      sendMessage("Some copies aren't in the media library and can't be moved to Trash")
-      return
-    }
 
     invalidateReload()
     _isDeleting.value = true
@@ -257,7 +256,14 @@ class DuplicateVideosViewModel(
         _isDeleting.value = false
       }
       if (needsRefresh) {
-        reloadCachedResults(preserveSelection = false)
+        if (currentSkippedCount > 0) {
+          // Unreadable files have no fingerprint, so a cached reload would keep showing the
+          // stale results. Run the incremental scan so "Refreshing…" actually refreshes.
+          _uiState.value = buildResultsState(emptySet())
+          startScan()
+        } else {
+          reloadCachedResults(preserveSelection = false)
+        }
       }
     }
   }
@@ -279,8 +285,8 @@ class DuplicateVideosViewModel(
           val cached = repository.loadCachedLibrary()
           if (generation != reloadGeneration || _isDeleting.value) return@launch
           if (cached == null) {
-            // A previous session with skipped files can never become fully cached. Keep its
-            // results (and skipped notice) instead of dropping to Intro.
+            // Skipped files have no fingerprint, so the cache stays incomplete. Keep the
+            // current results/notice on rotation or resume instead of dropping to Intro.
             if (previousResults == null || previousResults.skippedCount == 0) {
               _uiState.value = DuplicateVideosUiState.Intro
             }

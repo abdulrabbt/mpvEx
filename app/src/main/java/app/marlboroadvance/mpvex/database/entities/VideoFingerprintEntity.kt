@@ -12,5 +12,4 @@ data class VideoFingerprintEntity(
   val dateModified: Long,
   val sha256: String,
   val algorithmVersion: Int,
-  val computedAt: Long,
 )

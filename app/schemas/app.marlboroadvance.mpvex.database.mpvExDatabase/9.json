@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 9,
-    "identityHash": "26ecf586c8f6ec92daa1ad6360365564",
+    "identityHash": "80704a9379406b1a8013b02b585cb5d0",
     "entities": [
       {
         "tableName": "PlaybackStateEntity",
@@ -243,7 +243,7 @@
       },
       {
         "tableName": "video_fingerprints",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`path` TEXT NOT NULL, `size` INTEGER NOT NULL, `dateModified` INTEGER NOT NULL, `sha256` TEXT NOT NULL, `algorithmVersion` INTEGER NOT NULL, `computedAt` INTEGER NOT NULL, PRIMARY KEY(`path`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`path` TEXT NOT NULL, `size` INTEGER NOT NULL, `dateModified` INTEGER NOT NULL, `sha256` TEXT NOT NULL, `algorithmVersion` INTEGER NOT NULL, PRIMARY KEY(`path`))",
         "fields": [
           {
             "fieldPath": "path",
@@ -272,12 +272,6 @@
           {
             "fieldPath": "algorithmVersion",
             "columnName": "algorithmVersion",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "computedAt",
-            "columnName": "computedAt",
             "affinity": "INTEGER",
             "notNull": true
           }
@@ -513,7 +507,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '26ecf586c8f6ec92daa1ad6360365564')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '80704a9379406b1a8013b02b585cb5d0')"
     ]
   }
 }

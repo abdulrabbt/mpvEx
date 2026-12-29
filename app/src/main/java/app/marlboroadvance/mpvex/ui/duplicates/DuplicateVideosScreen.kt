@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -49,6 +50,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -152,7 +154,6 @@ private fun DuplicateTopBar(
   onBack: () -> Unit,
   onRefresh: (() -> Unit)? = null,
   refreshEnabled: Boolean = true,
-  backEnabled: Boolean = true,
 ) {
   BrowserTopBar(
     title = "Duplicates",
@@ -161,7 +162,6 @@ private fun DuplicateTopBar(
     totalCount = 0,
     onCancelSelection = {},
     onBackClick = onBack,
-    backEnabled = backEnabled,
     additionalActions = {
       if (onRefresh != null) {
         IconButton(onClick = onRefresh, enabled = refreshEnabled) {
@@ -254,7 +254,6 @@ private fun DuplicateVideosContent() {
         onBack = handleBack,
         onRefresh = { viewModel.startScan() },
         refreshEnabled = scanPossible && !isDeleting,
-        backEnabled = !isDeleting,
       )
     },
   ) { padding ->
@@ -296,20 +295,75 @@ private fun DuplicateVideosContent() {
     val selectedVideos =
       current.groups.flatMap { it.videos }.filter { it.path in current.selectedPaths }
     if (selectedVideos.isNotEmpty()) {
-      DeleteConfirmationDialog(
-        isOpen = true,
-        onDismiss = { showDeleteDialog = false },
-        onConfirm = {
-          showDeleteDialog = false
-          viewModel.deleteSelected()
-        },
-        itemType = "video",
-        itemCount = selectedVideos.size,
-        itemNames = selectedVideos.map { it.displayName },
-        isMoveToTrash = trashSupported,
-      )
+      val dismiss = { showDeleteDialog = false }
+      val confirm = {
+        showDeleteDialog = false
+        viewModel.deleteSelected()
+      }
+      if (trashSupported) {
+        MoveToTrashConfirmationDialog(
+          itemCount = selectedVideos.size,
+          onDismiss = dismiss,
+          onConfirm = confirm,
+        )
+      } else {
+        DeleteConfirmationDialog(
+          isOpen = true,
+          onDismiss = dismiss,
+          onConfirm = confirm,
+          itemType = "video",
+          itemCount = selectedVideos.size,
+          itemNames = selectedVideos.map { it.displayName },
+        )
+      }
     }
   }
+}
+
+@Composable
+private fun MoveToTrashConfirmationDialog(
+  itemCount: Int,
+  onDismiss: () -> Unit,
+  onConfirm: () -> Unit,
+) {
+  val itemText = if (itemCount == 1) "video" else "videos"
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Text(
+        text = "Move $itemCount $itemText to Trash?",
+        style = MaterialTheme.typography.headlineMedium,
+        fontWeight = FontWeight.Bold,
+      )
+    },
+    confirmButton = {
+      Button(
+        onClick = {
+          onConfirm()
+          onDismiss()
+        },
+        colors =
+          ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+          ),
+        shape = MaterialTheme.shapes.extraLarge,
+      ) {
+        Text("Move to Trash", fontWeight = FontWeight.Bold)
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        shape = MaterialTheme.shapes.extraLarge,
+      ) {
+        Text("Cancel", fontWeight = FontWeight.Medium)
+      }
+    },
+    containerColor = MaterialTheme.colorScheme.surface,
+    tonalElevation = 6.dp,
+    shape = MaterialTheme.shapes.extraLarge,
+  )
 }
 
 @Composable

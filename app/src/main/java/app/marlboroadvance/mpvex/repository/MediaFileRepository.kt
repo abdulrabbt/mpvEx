@@ -304,13 +304,18 @@ object MediaFileRepository {
     }
 
   /**
-   * Returns every video in shared storage in one MediaStore query.
-   * Callers that need exclusions (for example blacklisted folders) filter the result.
+   * Returns every video in shared storage, including external-volume/filesystem fallback folders.
+   * Callers that need exclusions (for example blacklisted folders) filter the result. When
+   * [propagateErrors] is true, listing failures are rethrown so storage errors are not mistaken
+   * for a genuinely empty library.
    */
-  suspend fun getAllVideos(context: Context): List<Video> =
+  suspend fun getAllVideos(
+    context: Context,
+    propagateErrors: Boolean = false,
+  ): List<Video> =
     withContext(Dispatchers.IO) {
       try {
-        val videos = VideoScanUtils.getAllVideos(context)
+        val videos = VideoScanUtils.getAllVideos(context, propagateErrors)
         val indexedBuckets = videos.mapTo(mutableSetOf()) { it.bucketId }
 
         // Pick up folders that only exist in the external-volume scan or the filesystem fallback.
@@ -321,23 +326,9 @@ object MediaFileRepository {
         (videos + missingFolderVideos).distinctBy { it.path }
       } catch (e: Exception) {
         Log.e(TAG, "Error getting all videos", e)
+        if (propagateErrors) throw e
         emptyList()
       }
-    }
-
-  /**
-   * Like [getAllVideos], but propagates MediaStore query failures so storage errors are
-   * not mistaken for a genuinely empty library.
-   */
-  suspend fun getAllVideosStrict(context: Context): List<Video> =
-    withContext(Dispatchers.IO) {
-      val videos = VideoScanUtils.getAllVideosStrict(context)
-      val indexedBuckets = videos.mapTo(mutableSetOf()) { it.bucketId }
-      val missingFolderVideos =
-        getAllVideoFolders(context)
-          .filter { it.bucketId !in indexedBuckets }
-          .flatMap { folder -> VideoScanUtils.getVideosInFolder(context, folder.bucketId) }
-      (videos + missingFolderVideos).distinctBy { it.path }
     }
 
   suspend fun getVideosFromFiles(

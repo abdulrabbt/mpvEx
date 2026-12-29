@@ -123,9 +123,6 @@ object PermissionUtils {
     context: Context,
     uris: List<Uri>,
   ): TrashRequestOutcome {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || uris.isEmpty()) {
-      return TrashRequestOutcome.UNAVAILABLE
-    }
     return withContext(Dispatchers.Main) {
       suspendCancellableCoroutine { continuation ->
         val launcher = mediaRequestLauncher ?: run {
@@ -328,7 +325,9 @@ object PermissionUtils {
       return when (requestTrashAccess(context, videos.map { it.uri })) {
         TrashRequestOutcome.APPROVED -> {
           videos.forEach { video -> Log.d(TAG, "✓ Moved to trash: ${video.displayName}") }
-          finalizeDeletion(context, videos)
+          // Trash is recoverable, so keep history, resume state, metadata cache, and playlist
+          // references intact for a restored copy.
+          finalizeDeletion(context, videos, cleanReferences = false)
           VideoRemovalResult(videos, emptyList())
         }
         TrashRequestOutcome.CANCELLED -> {
@@ -372,16 +371,22 @@ object PermissionUtils {
       }
 
     /**
-     * Shared post-delete step: reconciles all app data (history, playback state,
-     * metadata cache, playlist items), tells MediaStore the files are
-     * gone to close the stale-listing window, and broadcasts the library change.
+     * Shared post-delete step: optionally reconciles app data (history, playback state,
+     * metadata cache, playlist items), tells MediaStore the files are gone to close the
+     * stale-listing window, and broadcasts the library change. Trash skips reference cleanup
+     * so a restored file keeps its history and playlist entries.
      */
-    private suspend fun finalizeDeletion(context: Context, deletedVideos: List<Video>) {
+    private suspend fun finalizeDeletion(
+      context: Context,
+      deletedVideos: List<Video>,
+      cleanReferences: Boolean = true,
+    ) {
       if (deletedVideos.isEmpty()) return
 
-      // Clean up all references to the deleted files.
-      runCatching { VideoDeletionReconciler.onVideosDeleted(deletedVideos) }
-        .onFailure { Log.w(TAG, "Post-delete reconciliation failed", it) }
+      if (cleanReferences) {
+        runCatching { VideoDeletionReconciler.onVideosDeleted(deletedVideos) }
+          .onFailure { Log.w(TAG, "Post-delete reconciliation failed", it) }
+      }
 
       // Ask MediaStore to re-index the deleted paths so they don't linger in
       // scan results until Android notices on its own.

@@ -46,87 +46,79 @@ fun DeleteConfirmationDialog(
         fontWeight = FontWeight.Bold,
       )
     },
-    text = {
-      Column(
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-      ) {
-        Card(
-          colors =
-            CardDefaults.cardColors(
-              containerColor =
-                if (isMoveToTrash) {
-                  MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
-                } else {
-                  MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
-                },
-            ),
-          shape = MaterialTheme.shapes.extraLarge,
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Text(
-            text =
-              if (isMoveToTrash) {
-                "The selected item${if (itemCount == 1) "" else "s"} will be moved to the system Trash and can be restored from there until the Trash is emptied."
-              } else {
-                "This action cannot be undone. The selected item${if (itemCount == 1) "" else "s"} will be permanently deleted."
-              },
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = FontWeight.Medium,
-            color =
-              if (isMoveToTrash) {
-                MaterialTheme.colorScheme.onPrimaryContainer
-              } else {
-                MaterialTheme.colorScheme.onErrorContainer
-              },
-            modifier = Modifier.padding(16.dp),
-          )
-        }
-
-        if (itemNames.isNotEmpty()) {
-          Card(
-            colors =
-              CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
-              ),
-            shape = MaterialTheme.shapes.extraLarge,
-            modifier = Modifier.fillMaxWidth(),
+    // Trash mode only needs the title count; the permanent-delete dialog keeps its
+    // destructive warning and selected filenames.
+    text =
+      if (isMoveToTrash) {
+        null
+      } else {
+        {
+          Column(
+            verticalArrangement = Arrangement.spacedBy(16.dp),
           ) {
-            Column(
-              modifier = Modifier.padding(16.dp),
+            Card(
+              colors =
+                CardDefaults.cardColors(
+                  containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                ),
+              shape = MaterialTheme.shapes.extraLarge,
+              modifier = Modifier.fillMaxWidth(),
             ) {
-              val scrollState = rememberScrollState()
+              Text(
+                text = "This action cannot be undone. The selected item${if (itemCount == 1) "" else "s"} will be permanently deleted.",
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.padding(16.dp),
+              )
+            }
 
-              Column(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .heightIn(max = 200.dp)
-                  .verticalScroll(scrollState),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            if (itemNames.isNotEmpty()) {
+              Card(
+                colors =
+                  CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                  ),
+                shape = MaterialTheme.shapes.extraLarge,
+                modifier = Modifier.fillMaxWidth(),
               ) {
-                itemNames.forEachIndexed { index, name ->
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start,
+                Column(
+                  modifier = Modifier.padding(16.dp),
+                ) {
+                  val scrollState = rememberScrollState()
+
+                  Column(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(max = 200.dp)
+                      .verticalScroll(scrollState),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                   ) {
-                    Text(
-                      text = "${index + 1}. ",
-                      style = MaterialTheme.typography.bodyLarge,
-                      color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                      text = name,
-                      style = MaterialTheme.typography.bodyLarge,
-                      color = MaterialTheme.colorScheme.onSurface,
-                      modifier = Modifier.weight(1f),
-                    )
+                    itemNames.forEachIndexed { index, name ->
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Start,
+                      ) {
+                        Text(
+                          text = "${index + 1}. ",
+                          style = MaterialTheme.typography.bodyLarge,
+                          color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                          text = name,
+                          style = MaterialTheme.typography.bodyLarge,
+                          color = MaterialTheme.colorScheme.onSurface,
+                          modifier = Modifier.weight(1f),
+                        )
+                      }
+                    }
                   }
                 }
               }
             }
           }
         }
-      }
-    },
+      },
     confirmButton = {
       Button(
         onClick = {

@@ -54,10 +54,20 @@ object VideoScanUtils {
     
     /**
      * Get every video from shared storage in one MediaStore query.
+     * When [propagateErrors] is true, MediaStore query failures propagate so callers that
+     * must not present a failed query as an empty library can show an error instead.
      */
-    suspend fun getAllVideos(context: Context): List<Video> = withContext(Dispatchers.IO) {
+    suspend fun getAllVideos(
+        context: Context,
+        propagateErrors: Boolean = false,
+    ): List<Video> = withContext(Dispatchers.IO) {
         val videosMap = mutableMapOf<String, Video>()
-        scanVideosFromMediaStore(context, null, videosMap)
+        scanVideosFromMediaStore(
+            context,
+            null,
+            videosMap,
+            throwOnQueryError = propagateErrors,
+        )
         videosMap.values.toList()
     }
 
@@ -67,7 +77,8 @@ object VideoScanUtils {
     private fun scanVideosFromMediaStore(
         context: Context,
         folderPath: String?,
-        videosMap: MutableMap<String, Video>
+        videosMap: MutableMap<String, Video>,
+        throwOnQueryError: Boolean = false,
     ) {
         val projection = arrayOf(
             MediaStore.Video.Media._ID,
@@ -87,13 +98,20 @@ object VideoScanUtils {
         val selectionArgs = normalizedFolder?.let { arrayOf("$it/%") }
         
         try {
-            context.contentResolver.query(
+            val cursor = context.contentResolver.query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 projection,
                 selection,
                 selectionArgs,
                 "${MediaStore.Video.Media.DISPLAY_NAME} ASC"
-            )?.use { cursor ->
+            )
+            if (cursor == null) {
+                if (throwOnQueryError) {
+                    throw IllegalStateException("MediaStore video query returned no cursor")
+                }
+                return
+            }
+            cursor.use { cursor ->
                 val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
                 val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
                 val dataColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
@@ -162,6 +180,7 @@ object VideoScanUtils {
             
         } catch (e: Exception) {
             Log.e(TAG, "MediaStore video scan error", e)
+            if (throwOnQueryError) throw e
         }
     }
     

@@ -47,6 +47,8 @@ object PermissionUtils {
   private var resultOkCallback: () -> Unit = {}
   private var resultCancelledCallback: () -> Unit = {}
 
+  private enum class TrashRequestOutcome { APPROVED, CANCELLED, UNAVAILABLE }
+
   /**
    * Set the media access launcher from MainActivity.
    */
@@ -112,6 +114,26 @@ object PermissionUtils {
         resultCancelledCallback = { continuation.resumeWith(Result.success(false)) }
         
         val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
+        launcher.launch(IntentSenderRequest.Builder(pendingIntent).build())
+      }
+    }
+  }
+
+  private suspend fun requestTrashAccess(
+    context: Context,
+    uris: List<Uri>,
+  ): TrashRequestOutcome {
+    return withContext(Dispatchers.Main) {
+      suspendCancellableCoroutine { continuation ->
+        val launcher = mediaRequestLauncher ?: run {
+          continuation.resumeWith(Result.success(TrashRequestOutcome.UNAVAILABLE))
+          return@suspendCancellableCoroutine
+        }
+
+        resultOkCallback = { continuation.resumeWith(Result.success(TrashRequestOutcome.APPROVED)) }
+        resultCancelledCallback = { continuation.resumeWith(Result.success(TrashRequestOutcome.CANCELLED)) }
+
+        val pendingIntent = MediaStore.createTrashRequest(context.contentResolver, uris, true)
         launcher.launch(IntentSenderRequest.Builder(pendingIntent).build())
       }
     }
@@ -232,6 +254,19 @@ object PermissionUtils {
   object StorageOps {
     private const val TAG = "StorageOps"
 
+    val supportsSystemTrash: Boolean
+      get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    data class VideoRemovalResult(
+      val removedVideos: List<Video>,
+      val failedVideos: List<Video>,
+      /** True when a system Trash prompt was shown and dismissed without approval. */
+      val cancelled: Boolean = false,
+    ) {
+      val removedCount: Int get() = removedVideos.size
+      val failedCount: Int get() = failedVideos.size
+    }
+
     /**
      * Check if MANAGE_EXTERNAL_STORAGE permission is available and granted
      */
@@ -248,22 +283,71 @@ object PermissionUtils {
     suspend fun deleteVideos(
       context: Context,
       videos: List<Video>,
-    ): Pair<Int, Int> =
+    ): Pair<Int, Int> {
+      val result = removeVideosWithResult(context, videos, moveToTrash = false)
+      return result.removedCount to result.failedCount
+    }
+
+    /**
+     * Removes videos and reports which exact items succeeded or failed.
+     * When [moveToTrash] is true on Android 11+, MediaStore moves eligible media to the
+     * system trash (recoverable) after user approval. On older Android versions this
+     * falls back to permanent deletion; callers should only pass true when [supportsSystemTrash].
+     */
+    suspend fun removeVideosWithResult(
+      context: Context,
+      videos: List<Video>,
+      moveToTrash: Boolean,
+    ): VideoRemovalResult =
       withContext(Dispatchers.IO) {
-        if (!BuildConfig.SCOPED_STORAGE_ONLY || hasManageStoragePermission()) {
+        if (moveToTrash && supportsSystemTrash) {
+          trashVideos(context, videos)
+        } else if (!BuildConfig.SCOPED_STORAGE_ONLY || hasManageStoragePermission()) {
           deleteVideosDirectly(context, videos)
         } else {
           deleteVideosScoped(context, videos)
         }
       }
 
+    private suspend fun trashVideos(
+      context: Context,
+      videos: List<Video>,
+    ): VideoRemovalResult {
+      if (videos.isEmpty()) return VideoRemovalResult(emptyList(), emptyList())
+      val unsupportedCount = videos.count { it.uri.scheme != "content" }
+      if (unsupportedCount > 0) {
+        // MediaStore's Trash only manages indexed media. Fail the whole batch rather than
+        // silently falling back to permanent deletion or partially trashing a selection.
+        Log.w(TAG, "Cannot move $unsupportedCount non-MediaStore item(s) to trash")
+        return VideoRemovalResult(emptyList(), videos)
+      }
+
+      return when (requestTrashAccess(context, videos.map { it.uri })) {
+        TrashRequestOutcome.APPROVED -> {
+          videos.forEach { video -> Log.d(TAG, "✓ Moved to trash: ${video.displayName}") }
+          // Trash is recoverable, so keep history, resume state, metadata cache, and playlist
+          // references intact for a restored copy.
+          finalizeDeletion(context, videos, cleanReferences = false)
+          VideoRemovalResult(videos, emptyList())
+        }
+        TrashRequestOutcome.CANCELLED -> {
+          Log.w(TAG, "Trash request cancelled for ${videos.size} item(s)")
+          VideoRemovalResult(emptyList(), emptyList(), cancelled = true)
+        }
+        TrashRequestOutcome.UNAVAILABLE -> {
+          Log.w(TAG, "Trash request unavailable for ${videos.size} item(s)")
+          VideoRemovalResult(emptyList(), videos)
+        }
+      }
+    }
+
     /**
      * Delete videos using direct file operations (requires MANAGE_EXTERNAL_STORAGE on Android 11+)
      */
-    private suspend fun deleteVideosDirectly(context: Context, videos: List<Video>): Pair<Int, Int> =
+    private suspend fun deleteVideosDirectly(context: Context, videos: List<Video>): VideoRemovalResult =
       withContext(Dispatchers.IO) {
-        var failed = 0
         val deletedVideos = mutableListOf<Video>()
+        val failedVideos = mutableListOf<Video>()
 
         for (video in videos) {
           try {
@@ -272,31 +356,37 @@ object PermissionUtils {
               deletedVideos += video
               Log.d(TAG, "✓ Deleted: ${video.displayName}")
             } else {
-              failed++
+              failedVideos += video
               Log.w(TAG, "✗ Failed to delete: ${video.displayName}")
             }
           } catch (e: Exception) {
-            failed++
+            failedVideos += video
             Log.e(TAG, "✗ Error deleting ${video.displayName}", e)
           }
         }
 
         finalizeDeletion(context, deletedVideos)
 
-        Pair(deletedVideos.size, failed)
+        VideoRemovalResult(deletedVideos, failedVideos)
       }
 
     /**
-     * Shared post-delete step: reconciles all app data (history, playback state,
-     * metadata cache, playlist items), tells MediaStore the files are
-     * gone to close the stale-listing window, and broadcasts the library change.
+     * Shared post-delete step: optionally reconciles app data (history, playback state,
+     * metadata cache, playlist items), tells MediaStore the files are gone to close the
+     * stale-listing window, and broadcasts the library change. Trash skips reference cleanup
+     * so a restored file keeps its history and playlist entries.
      */
-    private suspend fun finalizeDeletion(context: Context, deletedVideos: List<Video>) {
+    private suspend fun finalizeDeletion(
+      context: Context,
+      deletedVideos: List<Video>,
+      cleanReferences: Boolean = true,
+    ) {
       if (deletedVideos.isEmpty()) return
 
-      // Clean up all references to the deleted files.
-      runCatching { VideoDeletionReconciler.onVideosDeleted(deletedVideos) }
-        .onFailure { Log.w(TAG, "Post-delete reconciliation failed", it) }
+      if (cleanReferences) {
+        runCatching { VideoDeletionReconciler.onVideosDeleted(deletedVideos) }
+          .onFailure { Log.w(TAG, "Post-delete reconciliation failed", it) }
+      }
 
       // Ask MediaStore to re-index the deleted paths so they don't linger in
       // scan results until Android notices on its own.
@@ -321,10 +411,10 @@ object PermissionUtils {
     private suspend fun deleteVideosScoped(
       context: Context,
       videos: List<Video>,
-    ): Pair<Int, Int> =
+    ): VideoRemovalResult =
       withContext(Dispatchers.IO) {
-        var failed = 0
         val deletedVideos = mutableListOf<Video>()
+        val failedVideos = mutableListOf<Video>()
 
         val contentVideos = videos.filter { it.uri.scheme == "content" }
         val fileVideos = videos.filter { it.uri.scheme != "content" }
@@ -337,7 +427,7 @@ object PermissionUtils {
               Log.d(TAG, "✓ Deleted (scoped request): ${video.displayName}")
             }
           } else {
-            failed += contentVideos.size
+            failedVideos += contentVideos
             Log.w(TAG, "✗ Delete request denied/cancelled for ${contentVideos.size} item(s)")
           }
         } else {
@@ -348,11 +438,11 @@ object PermissionUtils {
                 deletedVideos += video
                 Log.d(TAG, "✓ Deleted (scoped): ${video.displayName}")
               } else {
-                failed++
+                failedVideos += video
                 Log.w(TAG, "✗ Failed to delete (scoped): ${video.displayName}")
               }
             } catch (e: Exception) {
-              failed++
+              failedVideos += video
               Log.e(TAG, "✗ Error deleting (scoped) ${video.displayName}", e)
             }
           }
@@ -365,18 +455,18 @@ object PermissionUtils {
               deletedVideos += video
               Log.d(TAG, "✓ Deleted (file fallback): ${video.displayName}")
             } else {
-              failed++
+              failedVideos += video
               Log.w(TAG, "✗ Failed to delete (file fallback): ${video.displayName}")
             }
           } catch (e: Exception) {
-            failed++
+            failedVideos += video
             Log.e(TAG, "✗ Error deleting (file fallback) ${video.displayName}", e)
           }
         }
 
         finalizeDeletion(context, deletedVideos)
 
-        Pair(deletedVideos.size, failed)
+        VideoRemovalResult(deletedVideos, failedVideos)
       }
 
     /**

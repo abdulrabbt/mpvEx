@@ -31,6 +31,14 @@ class NaturalOrderSortTest {
   }
 
   @Test
+  fun whitespaceInsideDigitsDoesNotJoinNumberRuns() {
+    // The old comparator parses "1" then "0" as separate tokens because of the space.
+    // Dropping whitespace from the precomputed key would turn it into 10 and sort it after 9.
+    assertLess("A 1 0", "A 9")
+    assertEquals("a 1 0", comparator.sortKey("A 1 0"))
+  }
+
+  @Test
   fun nonAsciiDigitsAreNormalized() {
     // Arabic-Indic digits must order like their ASCII equivalents.
     assertEquals(0, comparator.compare("مقطع ٢", "مقطع 2"))

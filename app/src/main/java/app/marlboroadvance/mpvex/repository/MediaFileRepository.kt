@@ -135,7 +135,6 @@ object MediaFileRepository {
         }
 
         val foldersMap = mutableMapOf<String, FolderAccumulator>()
-        val startedAtNanos = System.nanoTime()
 
       // 1. Single-pass query over MediaStore.Video
       try {
@@ -232,11 +231,6 @@ object MediaFileRepository {
       // immediately-expired cache entry.
       cacheTimestamp = System.currentTimeMillis()
 
-      Log.d(
-        TAG,
-        "Built folder index: ${result.size} folders in ${(System.nanoTime() - startedAtNanos) / 1_000_000} ms",
-      )
-
       result
     }
   }
@@ -310,11 +304,14 @@ object MediaFileRepository {
   suspend fun getVideosInFolder(
     context: Context,
     bucketId: String,
+    propagateErrors: Boolean = false,
   ): List<Video> =
     withContext(Dispatchers.IO) {
       try {
-        VideoScanUtils.getVideosInFolder(context, bucketId)
+        VideoScanUtils.getVideosInFolder(context, bucketId, propagateErrors)
       } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        if (propagateErrors) throw e
         Log.e(TAG, "Error getting videos for folder $bucketId", e)
         emptyList()
       }
@@ -344,7 +341,6 @@ object MediaFileRepository {
   ): List<Video> =
     withContext(Dispatchers.IO) {
       try {
-        val startedAtNanos = System.nanoTime()
         val videos = VideoScanUtils.getAllVideos(context, propagateErrors)
 
         // Pick up folders that only exist on external volumes. On the common
@@ -362,10 +358,6 @@ object MediaFileRepository {
           if (missingFolderVideos.isEmpty()) videos else (videos + missingFolderVideos).distinctBy { it.path }
         }
 
-        Log.d(
-          TAG,
-          "Loaded ${result.size} videos in ${(System.nanoTime() - startedAtNanos) / 1_000_000} ms",
-        )
         result
       } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e

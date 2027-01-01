@@ -12,14 +12,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -60,15 +58,6 @@ class ThumbnailRepository(
 
   private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val cacheInitialization = CompletableDeferred<Unit>()
-  private val maxconcurrentfolders = 3
-
-  private data class FolderState(
-    val signature: String,
-    @Volatile var nextIndex: Int = 0,
-  )
-
-  private val folderStates = ConcurrentHashMap<String, FolderState>()
-  private val folderJobs = ConcurrentHashMap<String, Job>()
 
   // Remembers videos that could not produce a thumbnail this session. Without this, every
   // scroll-off/scroll-back recomposition of a card retried the expensive mpv frame search for
@@ -122,14 +111,15 @@ class ThumbnailRepository(
         return@withContext null
       }
 
+      val baseKey = videoBaseKey(video)
       cacheInitialization.await()
-      if (key in failedKeys) return@withContext null
+      if (baseKey in failedKeys) return@withContext null
       synchronized(memoryCache) { memoryCache.get(key) }?.let { return@withContext it }
 
       val lock = generationLockFor(video)
       lock.withLock {
         synchronized(memoryCache) { memoryCache.get(key) }?.let { return@withLock it }
-        if (key in failedKeys) return@withLock null
+        if (baseKey in failedKeys) return@withLock null
 
         loadFromDisk(video, widthPx)?.let { thumbnail ->
           synchronized(memoryCache) { memoryCache.put(key, thumbnail) }
@@ -152,11 +142,11 @@ class ThumbnailRepository(
             }
 
         if (thumbnail == null) {
-          if (failedKeys.size < maxFailedKeys) failedKeys.add(key)
+          if (failedKeys.size < maxFailedKeys) failedKeys.add(baseKey)
           return@withLock null
         }
 
-        failedKeys.remove(key)
+        failedKeys.remove(baseKey)
         synchronized(memoryCache) { memoryCache.put(key, thumbnail) }
         _thumbnailReadyKeys.tryEmit(key)
         writeToDisk(video, thumbnail)
@@ -168,26 +158,6 @@ class ThumbnailRepository(
     val hash = videoBaseKey(video).hashCode()
     return generationLocks[(hash xor (hash ushr 16)) and (generationLocks.size - 1)]
   }
-
-  suspend fun getCachedThumbnail(
-    video: Video,
-    widthPx: Int,
-    heightPx: Int,
-  ): Bitmap? =
-    withContext(Dispatchers.IO) {
-      if (isNetworkUrl(video.path)) {
-        return@withContext null
-      }
-      
-      cacheInitialization.await()
-      val key = thumbnailKey(video, widthPx, heightPx)
-      synchronized(memoryCache) { memoryCache.get(key) }?.let { return@withContext it }
-      loadFromDisk(video, widthPx)?.let { thumbnail ->
-        synchronized(memoryCache) { memoryCache.put(key, thumbnail) }
-        return@withContext thumbnail
-      }
-      null
-    }
 
   fun getThumbnailFromMemory(
     video: Video,
@@ -203,9 +173,6 @@ class ThumbnailRepository(
   }
 
   fun clearThumbnailCache() {
-    folderJobs.values.forEach { it.cancel() }
-    folderJobs.clear()
-    folderStates.clear()
     failedKeys.clear()
 
     synchronized(memoryCache) {
@@ -217,51 +184,6 @@ class ThumbnailRepository(
         diskDir.listFiles()?.forEach { it.delete() }
       }
     }
-  }
-
-  fun startFolderThumbnailGeneration(
-    folderId: String,
-    videos: List<Video>,
-    widthPx: Int,
-    heightPx: Int,
-  ) {
-    if (videos.isEmpty()) return
-    
-    folderJobs.remove(folderId)?.cancel()
-    folderJobs[folderId] =
-      repositoryScope.launch(Dispatchers.Default) {
-        val filteredVideos = videos.filterNot { isNetworkUrl(it.path) }
-
-        if (filteredVideos.isEmpty() || !isActive) return@launch
-
-        folderJobs.entries.removeAll { !it.value.isActive }
-
-        if (folderJobs.size >= maxconcurrentfolders && !folderJobs.containsKey(folderId)) {
-          folderJobs.entries.firstOrNull()?.let { (oldestId, job) ->
-            job.cancel()
-            folderJobs.remove(oldestId)
-            folderStates.remove(oldestId)
-          }
-        }
-
-        val signature = folderSignature(filteredVideos, widthPx, heightPx)
-        val state =
-          folderStates.compute(folderId) { _, existing ->
-            if (existing == null || existing.signature != signature) {
-              FolderState(signature = signature, nextIndex = 0)
-            } else {
-              existing
-            }
-          }!!
-
-        var i = state.nextIndex
-        while (i < filteredVideos.size && isActive) {
-          val video = filteredVideos[i]
-          getThumbnail(video, widthPx, heightPx)
-          i++
-          state.nextIndex = i
-        }
-      }
   }
 
   fun thumbnailKey(
@@ -573,24 +495,6 @@ class ThumbnailRepository(
       path.startsWith("rtsp://", ignoreCase = true) ||
       path.startsWith("ftp://", ignoreCase = true) ||
       path.startsWith("sftp://", ignoreCase = true)
-  }
-
-  private fun folderSignature(
-    videos: List<Video>,
-    widthPx: Int,
-    heightPx: Int,
-  ): String {
-    val md = MessageDigest.getInstance("MD5")
-    md.update("$widthPx|$heightPx|".toByteArray())
-    for (v in videos) {
-      md.update(v.path.toByteArray())
-      md.update("|".toByteArray())
-      md.update(v.size.toString().toByteArray())
-      md.update("|".toByteArray())
-      md.update(v.dateModified.toString().toByteArray())
-      md.update(";".toByteArray())
-    }
-    return md.digest().joinToString("") { b -> "%02x".format(b) }
   }
 
   private companion object {

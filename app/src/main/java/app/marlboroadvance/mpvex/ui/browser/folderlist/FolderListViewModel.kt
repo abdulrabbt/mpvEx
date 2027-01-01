@@ -246,11 +246,14 @@ class FolderListViewModel(
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Error calculating new video counts", e)
-        // Keep the previous badges if we already had them; a transient read error should not
-        // silently clear all "new" counts.
-        if (_foldersWithNewCount.value.isEmpty()) {
-          _foldersWithNewCount.value = folders.map { FolderWithNewCount(it, 0) }
-        }
+        // Keep previous badges for folders that are still shown, but drop stale entries for
+        // folders that were removed/hidden since that calculation.
+        val previousCounts =
+          _foldersWithNewCount.value.associate { it.folder.bucketId to it.newVideoCount }
+        _foldersWithNewCount.value =
+          folders.map { folder ->
+            FolderWithNewCount(folder, previousCounts[folder.bucketId] ?: 0)
+          }
       }
     }
   }
@@ -271,7 +274,6 @@ class FolderListViewModel(
    * [refresh] and still triggers the targeted MediaScanner pass for unindexed files.
    */
   fun refreshFromMediaStore() {
-    Log.d(TAG, "Refreshing folder list from MediaStore")
     MediaFileRepository.clearCache()
     loadVideoFolders()
   }

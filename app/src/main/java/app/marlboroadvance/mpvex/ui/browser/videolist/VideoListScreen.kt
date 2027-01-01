@@ -191,16 +191,10 @@ data class VideoListScreen(
     // or metadata updates never flash the full-screen spinner back over an already-visible list.
     var sortedVideos by remember { mutableStateOf(emptyList<Video>()) }
     LaunchedEffect(videos, videoSortType, videoSortOrder) {
-      val sortStartedAt = android.os.SystemClock.uptimeMillis()
       sortedVideos =
         withContext(Dispatchers.Default) {
           SortUtils.sortVideos(videos, videoSortType, videoSortOrder)
         }
-      android.util.Log.d(
-        "VideoListScreen",
-        "Sorted ${videos.size} videos in ${android.os.SystemClock.uptimeMillis() - sortStartedAt} ms " +
-          "(+${android.os.SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis()} ms since process start)",
-      )
     }
     val sortedVideosWithInfo = remember(sortedVideos, videosWithPlaybackInfo) {
       if (sortedVideos.isEmpty()) {
@@ -556,7 +550,7 @@ data class VideoListScreen(
           // Preserve the list/grid scroll state while the history panel replaces the list.
           saveableStateHolder.SaveableStateProvider("video_list") {
             VideoListContent(
-        videosWithInfo = visibleVideosWithInfo,
+              videosWithInfo = visibleVideosWithInfo,
               isLoading = isLoading,
               hasCompletedInitialLoad = hasCompletedInitialLoad,
               isRefreshing = isRefreshing,
@@ -989,7 +983,6 @@ private fun VideoListContent(
                 isGridMode = mediaLayoutMode == MediaLayoutMode.GRID,
                 gridColumns = videoGridColumns,
                 showSubtitleIndicator = showSubtitleIndicator,
-                allowThumbnailGeneration = true,
               )
             }
             }
@@ -1053,7 +1046,6 @@ private fun VideoListContent(
                   },
                   isGridMode = false,
                   showSubtitleIndicator = showSubtitleIndicator,
-                  allowThumbnailGeneration = true,
                 )
               }
             }

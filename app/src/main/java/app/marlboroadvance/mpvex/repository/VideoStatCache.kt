@@ -65,15 +65,6 @@ object VideoStatCache {
   }
 
   /**
-   * Preload folder cache in background so it's ready in memory before user taps.
-   */
-  fun preload(context: Context, bucketId: String) {
-    if (!memCache.containsKey(bucketId)) {
-      load(context, bucketId)
-    }
-  }
-
-  /**
    * Returns an already-parsed entry without touching disk. ViewModel constructors use this so
    * the first composition never blocks on JSON parsing; the disk read happens on IO instead.
    */

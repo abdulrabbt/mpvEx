@@ -132,7 +132,6 @@ class VideoListViewModel(
   init {
     previousVideoCount = initialVideos.size
     lastMediaRefreshRequestAt = android.os.SystemClock.elapsedRealtime()
-    Log.d(tag, "VM created (+${sinceProcessStartMs()} ms since process start), memory cache=${initialVideos.size}")
 
     // Paint from the last persisted snapshot as soon as it can be parsed off the main thread.
     // Then reconcile with MediaStore after the first frame has settled. Without a snapshot
@@ -143,7 +142,6 @@ class VideoListViewModel(
       if (loadedFromCache) {
         cachedFolderLastModified = initialEntry?.folderLastModified ?: 0L
         refreshPlaybackInfoAsync(initialVideos)
-        Log.d(tag, "Using in-memory list (+${sinceProcessStartMs()} ms)")
       } else {
         val entry = VideoStatCache.load(getApplication(), cacheKey)
         val cached = entry?.videos?.let { videos ->
@@ -160,7 +158,6 @@ class VideoListViewModel(
           applyCachedVideos(cached)
           refreshPlaybackInfoAsync(cached)
           loadedFromCache = true
-          Log.d(tag, "Disk cache painted ${cached.size} videos (+${sinceProcessStartMs()} ms)")
         }
       }
 
@@ -168,7 +165,6 @@ class VideoListViewModel(
         // Defer background media sync so the cached list's first frame is not contested.
         delay(400)
       }
-      Log.d(tag, "Starting MediaStore refresh from cache=$loadedFromCache (+${sinceProcessStartMs()} ms)")
       loadVideos(isBackgroundRefresh = loadedFromCache)
     }
 
@@ -192,27 +188,16 @@ class VideoListViewModel(
   override fun refresh() {
     Log.d(tag, "Refreshing video list for bucket: $bucketId")
     cachedFolderLastModified = 0L // Force full stat refresh
-    if (bucketId != null) {
-      VideoStatCache.invalidate(bucketId)
-    } else {
-      VideoStatCache.invalidate(VideoStatCache.ALL_VIDEOS_KEY)
-    }
     _isLoading.value = true
     viewModelScope.launch(Dispatchers.IO) {
+      // Invalidation takes the cache's per-key monitor, which may be held by a large cache
+      // write. Do it on IO rather than from the UI callback that invoked refresh().
+      if (bucketId != null) {
+        VideoStatCache.invalidate(bucketId)
+      } else {
+        VideoStatCache.invalidate(VideoStatCache.ALL_VIDEOS_KEY)
+      }
       triggerMediaScan()
-      loadVideos(isBackgroundRefresh = false)
-    }
-  }
-
-  /**
-   * Fast refresh of playback state (watch progress, watched status)
-   * without clearing cache, rescanning disk, or showing a loading indicator.
-   */
-  fun refreshPlaybackInfo() {
-    val currentVideos = _videos.value
-    if (currentVideos.isNotEmpty()) {
-      refreshPlaybackInfoAsync(currentVideos)
-    } else {
       loadVideos(isBackgroundRefresh = false)
     }
   }
@@ -224,7 +209,6 @@ class VideoListViewModel(
    * automatically. Watch progress is refreshed along with it.
    */
   fun refreshFromMediaStore() {
-    Log.d(tag, "Refreshing video list from MediaStore on resume")
     loadVideos(isBackgroundRefresh = _videos.value.isNotEmpty())
   }
 
@@ -265,7 +249,6 @@ class VideoListViewModel(
 
         // Fast query of basic video info from MediaStore (or filesystem fallback)
         var videoList = queryVideos()
-        Log.d(tag, "MediaStore query returned ${videoList.size} videos (+${sinceProcessStartMs()} ms)")
 
         if (!isActive) return@launch
 
@@ -329,15 +312,17 @@ class VideoListViewModel(
         // Publish the scanned list immediately. Watch history and optional metadata extraction
         // are enrichments: they must never gate the first frame, otherwise opening a library
         // with thousands of videos feels like a loading screen instead of a gallery.
-        if (_videos.value != reconciledVideos) {
+        val listChanged = _videos.value != reconciledVideos
+        val folderStatChanged = bucketId != null && currentFolderMod != cachedFolderLastModified
+        if (listChanged) {
           publishVideos(reconciledVideos)
-          // Only rewrite the persisted snapshot when something actually changed. A normal
-          // resume or startup refresh usually returns the same list; skipping the multi-MB
-          // cache write keeps that path cheap (and avoids IO competing with thumbnails).
+        }
+        // Only rewrite the persisted snapshot when something actually changed. A normal
+        // resume or startup refresh usually returns the same list; skipping the multi-MB
+        // cache write keeps that path cheap. A folder whose directory stat changed still
+        // needs one write so its cached timestamp does not trigger a rescan every resume.
+        if (listChanged || folderStatChanged) {
           saveToCache(reconciledVideos, currentFolderMod)
-          Log.d(tag, "List published with ${reconciledVideos.size} videos (+${sinceProcessStartMs()} ms)")
-        } else {
-          Log.d(tag, "List unchanged (${reconciledVideos.size} videos, +${sinceProcessStartMs()} ms)")
         }
         _isLoading.value = false
         _hasCompletedInitialLoad.value = true
@@ -393,7 +378,9 @@ class VideoListViewModel(
       MediaFileRepository.getAllVideos(getApplication(), propagateErrors = true)
         .filter { it.bucketId !in blacklist }
     } else {
-      MediaFileRepository.getVideosInFolder(getApplication(), bucketId)
+      // Propagate query failures here too so a transient error never wipes a warm folder
+      // snapshot; the catch in loadVideos keeps the existing list/cache.
+      MediaFileRepository.getVideosInFolder(getApplication(), bucketId, propagateErrors = true)
     }
 
   private fun applyCachedVideos(cached: List<Video>) {
@@ -509,9 +496,6 @@ class VideoListViewModel(
         )
       }
   }
-
-  private fun sinceProcessStartMs(): Long =
-    android.os.SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis()
 
   private suspend fun triggerMediaScan() = withContext(Dispatchers.IO) {
     try {

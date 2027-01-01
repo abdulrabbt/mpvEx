@@ -48,10 +48,8 @@ import app.marlboroadvance.mpvex.preferences.AppearancePreferences
 import app.marlboroadvance.mpvex.preferences.BrowserPreferences
 import app.marlboroadvance.mpvex.preferences.preference.collectAsState
 import androidx.compose.foundation.combinedClickable
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 import kotlin.math.roundToInt
 
@@ -73,7 +71,6 @@ fun VideoCard(
   overrideShowSizeChip: Boolean? = null,
   overrideShowResolutionChip: Boolean? = null,
   useFolderNameStyle: Boolean = false,
-  allowThumbnailGeneration: Boolean = true,
 ) {
   val appearancePreferences = koinInject<AppearancePreferences>()
   val browserPreferences = koinInject<BrowserPreferences>()
@@ -132,7 +129,7 @@ fun VideoCard(
           mutableStateOf(thumbnailRepository.getThumbnailFromMemory(video, thumbWidthPx, thumbHeightPx))
         }
 
-        // Update thumbnail when the repository emits that this key became ready (folder prefetch or any other source).
+        // Update when the repository finishes this key (this card, another size, or a retry).
         LaunchedEffect(thumbnailKey) {
           thumbnailRepository.thumbnailReadyKeys
             .filter { it == thumbnailKey }
@@ -141,18 +138,11 @@ fun VideoCard(
             }
         }
 
-        // Optional immediate generation (used on screens that don't run folder-wide sequential generation).
-        LaunchedEffect(thumbnailKey, allowThumbnailGeneration, showThumbnails) {
+        // Thumbnails are requested lazily once the card has been visible briefly.
+        LaunchedEffect(thumbnailKey, showThumbnails) {
           if (thumbnail == null && showThumbnails) {
             delay(150)
-            thumbnail =
-              withContext(Dispatchers.IO) {
-                if (allowThumbnailGeneration) {
-                  thumbnailRepository.getThumbnail(video, thumbWidthPx, thumbHeightPx)
-                } else {
-                  thumbnailRepository.getCachedThumbnail(video, thumbWidthPx, thumbHeightPx)
-                }
-              }
+            thumbnail = thumbnailRepository.getThumbnail(video, thumbWidthPx, thumbHeightPx)
           }
         }
 
@@ -404,7 +394,7 @@ fun VideoCard(
           mutableStateOf(thumbnailRepository.getThumbnailFromMemory(video, thumbWidthPx, thumbHeightPx))
         }
 
-        // Update thumbnail when the repository emits that this key became ready (folder prefetch or any other source).
+        // Update when the repository finishes this key (this card, another size, or a retry).
         LaunchedEffect(thumbnailKey) {
           thumbnailRepository.thumbnailReadyKeys
             .filter { it == thumbnailKey }
@@ -413,18 +403,11 @@ fun VideoCard(
             }
         }
 
-        // Optional immediate generation (used on screens that don't run folder-wide sequential generation).
-        LaunchedEffect(thumbnailKey, allowThumbnailGeneration, showThumbnails) {
+        // Thumbnails are requested lazily once the card has been visible briefly.
+        LaunchedEffect(thumbnailKey, showThumbnails) {
           if (thumbnail == null && showThumbnails) {
             delay(150)
-            thumbnail =
-              withContext(Dispatchers.IO) {
-                if (allowThumbnailGeneration) {
-                  thumbnailRepository.getThumbnail(video, thumbWidthPx, thumbHeightPx)
-                } else {
-                  thumbnailRepository.getCachedThumbnail(video, thumbWidthPx, thumbHeightPx)
-                }
-              }
+            thumbnail = thumbnailRepository.getThumbnail(video, thumbWidthPx, thumbHeightPx)
           }
         }
 

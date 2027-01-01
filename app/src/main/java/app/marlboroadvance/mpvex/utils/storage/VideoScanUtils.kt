@@ -36,12 +36,18 @@ object VideoScanUtils {
      */
     suspend fun getVideosInFolder(
         context: Context,
-        folderPath: String
+        folderPath: String,
+        propagateErrors: Boolean = false,
     ): List<Video> = withContext(Dispatchers.IO) {
         val videosMap = mutableMapOf<String, Video>()
         
         // Try MediaStore first (fast)
-        scanVideosFromMediaStore(context, folderPath, videosMap)
+        scanVideosFromMediaStore(
+            context,
+            folderPath,
+            videosMap,
+            throwOnQueryError = propagateErrors,
+        )
         
         // Fallback to filesystem if MediaStore returned nothing
         val folder = File(folderPath)

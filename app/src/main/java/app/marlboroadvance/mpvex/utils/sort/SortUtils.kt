@@ -134,14 +134,14 @@ object SortUtils {
 
     /**
      * Pre-normalizes a display name for repeated comparisons: digits mapped to ASCII,
-     * ignored characters (whitespace) removed and case folded. Sorting a large library used
-     * to redo this, plus allocations, on every one of the ~N log N comparisons.
+     * case folded, and the result can then be reused across comparisons. Ignored characters
+     * stay in the key because whitespace between digits must break a number run; [compareKeys]
+     * still skips them at the same points as [compare].
      */
     fun sortKey(text: String): String {
       val normalized = normalizeDigits(text)
       val out = StringBuilder(normalized.length)
       for (c in normalized) {
-        if (shouldSkip(c)) continue
         out.append(if (ignoreCase) c.lowercaseChar() else c)
       }
       return out.toString()
@@ -153,6 +153,10 @@ object SortUtils {
       var ib = 0
 
       while (true) {
+        // Skip ignored characters at token boundaries, exactly as the original comparator did.
+        while (ia < aText.length && shouldSkip(aText[ia])) ia++
+        while (ib < bText.length && shouldSkip(bText[ib])) ib++
+
         // One or both strings ended => shorter string is smaller
         if (ia >= aText.length || ib >= bText.length) {
           return when {

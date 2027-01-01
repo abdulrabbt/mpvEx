@@ -2,6 +2,9 @@ package app.marlboroadvance.mpvex.preferences
 
 import app.marlboroadvance.mpvex.preferences.preference.PreferenceStore
 import app.marlboroadvance.mpvex.preferences.preference.getEnum
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
  * Preferences for the video browser (folder and video lists)
@@ -51,6 +54,15 @@ class BrowserPreferences(
 
   // Watched threshold preference (percentage 1-100)
   val watchedThreshold = preferenceStore.getInt("watched_threshold", 95)
+
+  // Recent video search queries, newest first, capped by SearchHistoryRepository.MAX_ENTRIES
+  val searchHistory =
+    preferenceStore.getObject(
+      key = "search_history",
+      defaultValue = emptyList<String>(),
+      serializer = { Json.encodeToString(it) },
+      deserializer = { Json.decodeFromString<List<String>>(it) },
+    )
 }
 
 /**

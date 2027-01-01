@@ -28,6 +28,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -66,6 +69,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -74,6 +78,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -102,6 +107,7 @@ import app.marlboroadvance.mpvex.preferences.PlayerPreferences
 import app.marlboroadvance.mpvex.preferences.SortOrder
 import app.marlboroadvance.mpvex.preferences.VideoSortType
 import app.marlboroadvance.mpvex.preferences.preference.collectAsState
+import app.marlboroadvance.mpvex.repository.SearchHistoryRepository
 import app.marlboroadvance.mpvex.presentation.Screen
 import app.marlboroadvance.mpvex.presentation.components.pullrefresh.PullRefreshBox
 import app.marlboroadvance.mpvex.BuildConfig
@@ -110,6 +116,7 @@ import app.marlboroadvance.mpvex.ui.browser.cards.VideoCard
 import app.marlboroadvance.mpvex.ui.browser.components.BrowserBottomBar
 import app.marlboroadvance.mpvex.ui.browser.components.BrowserTopBar
 import app.marlboroadvance.mpvex.ui.browser.components.HomeViewModeToggleButton
+import app.marlboroadvance.mpvex.ui.browser.components.SearchHistoryPanel
 import app.marlboroadvance.mpvex.ui.browser.dialogs.AddToPlaylistDialog
 import app.marlboroadvance.mpvex.ui.browser.dialogs.DeleteConfirmationDialog
 import app.marlboroadvance.mpvex.ui.browser.dialogs.FileOperationProgressDialog
@@ -160,6 +167,7 @@ data class VideoListScreen(
     val coroutineScope = rememberCoroutineScope()
     val backstack = LocalBackStack.current
     val browserPreferences = koinInject<BrowserPreferences>()
+    val searchHistoryRepository = koinInject<SearchHistoryRepository>()
     val playerPreferences = koinInject<PlayerPreferences>()
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val navigationBarHeight = app.marlboroadvance.mpvex.ui.browser.LocalNavigationBarHeight.current
@@ -213,7 +221,13 @@ data class VideoListScreen(
       }
 
     var isSearching by rememberSaveable { mutableStateOf(false) }
-    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val searchFieldState = rememberTextFieldState()
+    val searchQuery by remember(searchFieldState) { derivedStateOf { searchFieldState.text.toString() } }
+    val searchHistory by
+      searchHistoryRepository.history.collectAsState(initial = remember { searchHistoryRepository.current() })
+    val saveableStateHolder = rememberSaveableStateHolder()
+    val isShowingSearchHistory =
+      isSearching && searchQuery.isBlank() && searchHistory.isNotEmpty()
     val searchFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
     val visibleVideosWithInfo =
@@ -344,7 +358,7 @@ data class VideoListScreen(
     BackHandler(enabled = selectionManager.isInSelectionMode || isSearching) {
       if (isSearching) {
         isSearching = false
-        searchQuery = ""
+        searchFieldState.clearText()
       } else {
         selectionManager.clear()
       }
@@ -377,9 +391,8 @@ data class VideoListScreen(
           SearchBar(
             inputField = {
               SearchBarDefaults.InputField(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
-                onSearch = { },
+                state = searchFieldState,
+                onSearch = { query -> searchHistoryRepository.record(query) },
                 expanded = false,
                 onExpandedChange = { },
                 placeholder = { Text("Search all videos...") },
@@ -393,7 +406,7 @@ data class VideoListScreen(
                   IconButton(
                     onClick = {
                       isSearching = false
-                      searchQuery = ""
+                      searchFieldState.clearText()
                     },
                   ) {
                     Icon(
@@ -474,7 +487,7 @@ data class VideoListScreen(
       },
       floatingActionButton = {
         val navigationBarHeight = app.marlboroadvance.mpvex.ui.browser.LocalNavigationBarHeight.current
-        if (visibleVideosWithInfo.isNotEmpty()) {
+        if (visibleVideosWithInfo.isNotEmpty() && !isShowingSearchHistory) {
           TooltipBox(
             positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
             tooltip = { PlainTooltip { Text("Play recently played or first video") } },
@@ -489,6 +502,9 @@ data class VideoListScreen(
                   alignment = Alignment.BottomEnd,
                 ),
               onClick = {
+                if (isSearching && searchQuery.isNotBlank()) {
+                  searchHistoryRepository.record(searchQuery)
+                }
                 coroutineScope.launch {
                   if (isAllVideos) {
                     val lastPlayed = RecentlyPlayedOps.getRecentlyPlayed(limit = 1).firstOrNull()
@@ -526,36 +542,55 @@ data class VideoListScreen(
       val autoScrollToLastPlayed by browserPreferences.autoScrollToLastPlayed.collectAsState()
       
       Box(modifier = Modifier.fillMaxSize()) {
-        VideoListContent(
-          folderId = bucketId ?: "all_videos",
-          videosWithInfo = visibleVideosWithInfo,
-          isLoading = isLoading,
-          hasCompletedInitialLoad = hasCompletedInitialLoad,
-          isRefreshing = isRefreshing,
-          recentlyPlayedFilePath = lastPlayedInFolderPath ?: recentlyPlayedFilePath,
-          videosWereDeletedOrMoved = videosWereDeletedOrMoved,
-          autoScrollToLastPlayed = autoScrollToLastPlayed,
-          onRefresh = { viewModel.refresh() },
-          selectionManager = selectionManager,
-          onVideoClick = { video ->
-            if (selectionManager.isInSelectionMode) {
-              selectionManager.toggle(video)
-            } else {
-              // Always use MediaUtils.playFile which lets PlayerActivity auto-generate playlist
-              // This avoids TransactionTooLargeException from passing large playlists
-              // PlayerActivity will auto-generate playlist from folder if playlistMode is enabled
-              MediaUtils.playFile(video, context, if (isAllVideos) "all_videos" else "video_list")
-            }
-          },
-          onVideoLongClick = { video -> if (!isSearching) selectionManager.toggle(video) },
-          isFabVisible = isFabVisible,
-          modifier = Modifier.padding(padding),
-          showFloatingBottomBar = showFloatingBottomBar,
-          isSorting = isSorting,
-          selectionDisabled = isSearching,
-          emptyTitle = if (isSearching) "No results found" else if (isAllVideos) "No videos found" else "No videos in this folder",
-          emptyMessage = if (isSearching) "Try a different search." else if (isAllVideos) "Videos on your device will appear here" else "Videos you add to this folder will appear here",
-        )
+        if (isShowingSearchHistory) {
+          SearchHistoryPanel(
+            history = searchHistory,
+            onQueryClick = { query ->
+              searchFieldState.setTextAndPlaceCursorAtEnd(query)
+              searchHistoryRepository.record(query)
+            },
+            onClearAll = { searchHistoryRepository.clear() },
+            bottomPadding = navigationBarHeight,
+            modifier = Modifier.padding(padding),
+          )
+        } else {
+          // Preserve the list/grid scroll state while the history panel replaces the list.
+          saveableStateHolder.SaveableStateProvider("video_list") {
+            VideoListContent(
+              folderId = bucketId ?: "all_videos",
+              videosWithInfo = visibleVideosWithInfo,
+              isLoading = isLoading,
+              hasCompletedInitialLoad = hasCompletedInitialLoad,
+              isRefreshing = isRefreshing,
+              recentlyPlayedFilePath = lastPlayedInFolderPath ?: recentlyPlayedFilePath,
+              videosWereDeletedOrMoved = videosWereDeletedOrMoved,
+              autoScrollToLastPlayed = autoScrollToLastPlayed,
+              onRefresh = { viewModel.refresh() },
+              selectionManager = selectionManager,
+              onVideoClick = { video ->
+                if (selectionManager.isInSelectionMode) {
+                  selectionManager.toggle(video)
+                } else {
+                  if (isSearching && searchQuery.isNotBlank()) {
+                    searchHistoryRepository.record(searchQuery)
+                  }
+                  // Always use MediaUtils.playFile which lets PlayerActivity auto-generate playlist
+                  // This avoids TransactionTooLargeException from passing large playlists
+                  // PlayerActivity will auto-generate playlist from folder if playlistMode is enabled
+                  MediaUtils.playFile(video, context, if (isAllVideos) "all_videos" else "video_list")
+                }
+              },
+              onVideoLongClick = { video -> if (!isSearching) selectionManager.toggle(video) },
+              isFabVisible = isFabVisible,
+              modifier = Modifier.padding(padding),
+              showFloatingBottomBar = showFloatingBottomBar,
+              isSorting = isSorting,
+              selectionDisabled = isSearching,
+              emptyTitle = if (isSearching) "No results found" else if (isAllVideos) "No videos found" else "No videos in this folder",
+              emptyMessage = if (isSearching) "Try a different search." else if (isAllVideos) "Videos on your device will appear here" else "Videos you add to this folder will appear here",
+            )
+          }
+        }
         
         // Floating Material 3 Button Group overlay with animation
         // Play Store gating is intentionally bypassed here.

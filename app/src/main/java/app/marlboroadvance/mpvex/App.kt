@@ -7,11 +7,12 @@ import app.marlboroadvance.mpvex.di.FileManagerModule
 import app.marlboroadvance.mpvex.di.PreferencesModule
 import app.marlboroadvance.mpvex.presentation.crash.CrashActivity
 import app.marlboroadvance.mpvex.presentation.crash.GlobalExceptionHandler
-import app.marlboroadvance.mpvex.utils.media.MediaLibraryEvents
+import app.marlboroadvance.mpvex.repository.VideoStatCache
 import `is`.xyz.mpv.FastThumbnails
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 import org.koin.android.ext.koin.androidContext
@@ -41,42 +42,29 @@ class App : Application() {
 
     FastThumbnails.initialize(this)
 
-    // Perform cache maintenance on app startup (non-blocking)
+    // Warm the flat all-videos snapshot while Koin/Activity/Compose start up. By the time
+    // the first VideoListViewModel asks for it, the parsed list is usually already in memory,
+    // so only the background title sort remains before the list is shown. VideoStatCache.load
+    // is single-flight per key, so an early ViewModel request shares this parse instead of
+    // duplicating it.
+    applicationScope.launch(Dispatchers.IO) {
+      runCatching {
+        VideoStatCache.loadAllVideos(this@App)
+      }
+    }
+
+    // Perform cache maintenance after the first screen has had time to settle. It is
+    // deliberately deferred: on a large library this walks cache rows and can compete
+    // with the MediaStore read that paints the video list.
     applicationScope.launch {
+      delay(4_000)
       runCatching {
         metadataCache.performMaintenance()
       }
     }
-    
-    // Trigger media scan on app launch to detect new videos
-    applicationScope.launch {
-      runCatching {
-        triggerMediaScanOnLaunch()
-      }
-    }
-  }
-  
-  /**
-   * Trigger a media scan on app launch to ensure MediaStore is up-to-date
-   * This helps detect videos added by external apps while the app was closed
-   */
-  private fun triggerMediaScanOnLaunch() {
-    try {
-      val externalStorage = android.os.Environment.getExternalStorageDirectory()
-      
-      android.media.MediaScannerConnection.scanFile(
-        this,
-        arrayOf(externalStorage.absolutePath),
-        null, // Let MediaScanner detect all media types
-      ) { path, uri ->
-        android.util.Log.d("App", "Launch media scan completed for: $path")
-        // Notify the app that media library may have changed
-        MediaLibraryEvents.notifyChanged()
-      }
-      
-      android.util.Log.d("App", "Triggered media scan on app launch")
-    } catch (e: Exception) {
-      android.util.Log.e("App", "Failed to trigger media scan on launch", e)
-    }
+
+    // No full-storage MediaScanner run here. Android keeps MediaStore up to date system-wide,
+    // and a root scan on every cold start both duplicates that work and delays the gallery-like
+    // MediaStore read. Explicit pull-to-refresh still requests a targeted scan.
   }
 }

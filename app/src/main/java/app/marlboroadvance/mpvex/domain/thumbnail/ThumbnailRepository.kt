@@ -3,21 +3,28 @@ package app.marlboroadvance.mpvex.domain.thumbnail
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import android.util.LruCache
 import app.marlboroadvance.mpvex.domain.media.model.Video
 import app.marlboroadvance.mpvex.utils.media.MediaInfoOps
 import `is`.xyz.mpv.FastThumbnails
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -32,10 +39,27 @@ class ThumbnailRepository(
   private val diskJpegQuality = 85
   private val thumbnailSampleDimension = 256
   private val memoryCache: LruCache<String, Bitmap>
-  private val diskDir: File = File(context.filesDir, "thumbnails").apply { mkdirs() }
-  private val ongoingOperations = ConcurrentHashMap<String, Deferred<Bitmap?>>()
+  private val diskDir: File = File(context.filesDir, "thumbnails")
+
+  // Requests run in the caller's coroutine, so scrolling a card away cancels its pending
+  // decode/extraction instead of leaving orphaned work behind. Same-video requests (e.g. a
+  // list card at 128dp and a grid card at 160dp) serialize on a striped lock and share the
+  // cached bitmap produced by whichever request finishes first.
+  private val generationLocks = Array(1024) { Mutex() }
+
+  // Gallery-like quick path: a handful of MediaStore thumbnail reads in parallel.
+  private val mediaStoreSemaphore = Semaphore(permits = 4)
+
+  // Direct file extraction is slower than MediaStore, so keep it separate from the fast
+  // MediaStore permits; otherwise a few unindexed files could block every MediaStore hit.
+  private val thumbnailUtilsSemaphore = Semaphore(permits = 2)
+
+  // Heavy mpv frame extraction / best-frame scoring: only one at a time so visible cards can
+  // keep painting and scrolling while a difficult video resolves its thumbnail.
+  private val frameExtractionSemaphore = Semaphore(permits = 1)
 
   private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val cacheInitialization = CompletableDeferred<Unit>()
   private val maxconcurrentfolders = 3
 
   private data class FolderState(
@@ -45,6 +69,12 @@ class ThumbnailRepository(
 
   private val folderStates = ConcurrentHashMap<String, FolderState>()
   private val folderJobs = ConcurrentHashMap<String, Job>()
+
+  // Remembers videos that could not produce a thumbnail this session. Without this, every
+  // scroll-off/scroll-back recomposition of a card retried the expensive mpv frame search for
+  // the same unthumbnailable video, starving other visible cards. Cleared with the cache.
+  private val failedKeys = ConcurrentHashMap.newKeySet<String>()
+  private val maxFailedKeys = 4096
   
   private val _thumbnailReadyKeys =
     MutableSharedFlow<String>(
@@ -63,10 +93,20 @@ class ThumbnailRepository(
         ): Int = value.byteCount / 1024
       }
 
-    val cachePrefs = context.getSharedPreferences("thumbnail_cache", Context.MODE_PRIVATE)
-    if (cachePrefs.getInt("selection_version", 0) != THUMBNAIL_SELECTION_VERSION) {
-      clearThumbnailCache()
-      cachePrefs.edit().putInt("selection_version", THUMBNAIL_SELECTION_VERSION).apply()
+    // A selection-version bump can wipe the whole disk cache. Do that on IO rather than in
+    // the constructor, which is invoked from the first VideoCard composition.
+    repositoryScope.launch {
+      try {
+        val cachePrefs = context.getSharedPreferences("thumbnail_cache", Context.MODE_PRIVATE)
+        if (cachePrefs.getInt("selection_version", 0) != THUMBNAIL_SELECTION_VERSION) {
+          clearThumbnailCache()
+          cachePrefs.edit().putInt("selection_version", THUMBNAIL_SELECTION_VERSION).apply()
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to initialize thumbnail cache", e)
+      } finally {
+        cacheInitialization.complete(Unit)
+      }
     }
   }
 
@@ -82,47 +122,52 @@ class ThumbnailRepository(
         return@withContext null
       }
 
-      memoryCache.get(key)?.let { return@withContext it }
+      cacheInitialization.await()
+      if (key in failedKeys) return@withContext null
+      synchronized(memoryCache) { memoryCache.get(key) }?.let { return@withContext it }
 
-      ongoingOperations[key]?.let {
-        return@withContext it.await()
-      }
+      val lock = generationLockFor(video)
+      lock.withLock {
+        synchronized(memoryCache) { memoryCache.get(key) }?.let { return@withLock it }
+        if (key in failedKeys) return@withLock null
 
-      val deferred =
-        async {
-          try {
-            loadFromDisk(video, widthPx)?.let { thumbnail ->
-              memoryCache.put(key, thumbnail)
-              _thumbnailReadyKeys.tryEmit(key)
-              return@async thumbnail
-            }
-
-            if (isNetworkUrl(video.path)) {
-              return@async null
-            }
-
-            // MediaStore is Android's shared, cached representative thumbnail (the same source many
-            // gallery apps show). Prefer it; fall back to the scored frame picker when it is absent.
-            val thumbnail = generateWithMediaStore(video, diskCacheDimension)
-              ?: generateWithFastThumbnails(video, diskCacheDimension)
-
-            if (thumbnail == null) {
-              return@async null
-            }
-
-            memoryCache.put(key, thumbnail)
-            _thumbnailReadyKeys.tryEmit(key)
-            writeToDisk(video, thumbnail)
-
-            thumbnail
-          } finally {
-            ongoingOperations.remove(key)
-          }
+        loadFromDisk(video, widthPx)?.let { thumbnail ->
+          synchronized(memoryCache) { memoryCache.put(key, thumbnail) }
+          _thumbnailReadyKeys.tryEmit(key)
+          return@withLock thumbnail
         }
 
-      ongoingOperations[key] = deferred
-      return@withContext deferred.await()
+        // MediaStore is Android's shared, cached representative thumbnail (the same source
+        // many gallery apps show). Prefer it; only a bounded number of heavy frame
+        // extractions may run at once when MediaStore has no usable thumbnail.
+        val thumbnail =
+          mediaStoreSemaphore.withPermit { loadFromMediaStore(video, diskCacheDimension) }
+            ?: run {
+              currentCoroutineContext().ensureActive()
+              thumbnailUtilsSemaphore.withPermit { loadWithThumbnailUtils(video, diskCacheDimension) }
+            }
+            ?: run {
+              currentCoroutineContext().ensureActive()
+              frameExtractionSemaphore.withPermit { generateWithFastThumbnails(video, diskCacheDimension) }
+            }
+
+        if (thumbnail == null) {
+          if (failedKeys.size < maxFailedKeys) failedKeys.add(key)
+          return@withLock null
+        }
+
+        failedKeys.remove(key)
+        synchronized(memoryCache) { memoryCache.put(key, thumbnail) }
+        _thumbnailReadyKeys.tryEmit(key)
+        writeToDisk(video, thumbnail)
+        thumbnail
+      }
     }
+
+  private fun generationLockFor(video: Video): Mutex {
+    val hash = videoBaseKey(video).hashCode()
+    return generationLocks[(hash xor (hash ushr 16)) and (generationLocks.size - 1)]
+  }
 
   suspend fun getCachedThumbnail(
     video: Video,
@@ -134,6 +179,7 @@ class ThumbnailRepository(
         return@withContext null
       }
       
+      cacheInitialization.await()
       val key = thumbnailKey(video, widthPx, heightPx)
       synchronized(memoryCache) { memoryCache.get(key) }?.let { return@withContext it }
       loadFromDisk(video, widthPx)?.let { thumbnail ->
@@ -160,7 +206,7 @@ class ThumbnailRepository(
     folderJobs.values.forEach { it.cancel() }
     folderJobs.clear()
     folderStates.clear()
-    ongoingOperations.clear()
+    failedKeys.clear()
 
     synchronized(memoryCache) {
       memoryCache.evictAll()
@@ -275,6 +321,7 @@ class ThumbnailRepository(
   private fun writeToDisk(video: Video, bitmap: Bitmap) {
     val diskFile = File(diskDir, keyToFileName(diskKey(video)))
     runCatching {
+      diskDir.mkdirs()
       FileOutputStream(diskFile).use { out ->
         bitmap.compress(Bitmap.CompressFormat.JPEG, diskJpegQuality, out)
         out.flush()
@@ -306,15 +353,29 @@ class ThumbnailRepository(
     dimension: Int,
   ): Bitmap? {
     val path = video.path.ifBlank { video.uri.toString() }
-    val selected = runCatching { selectFastThumbnail(video, path, dimension) }.getOrNull()
+    val selected =
+      try {
+        selectFastThumbnail(video, path, dimension)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Scored thumbnail failed for ${video.displayName}: ${e.message}")
+        null
+      }
     if (selected != null) return selected
 
     // Last resort: the previous single fixed frame.
-    return runCatching {
+    currentCoroutineContext().ensureActive()
+    return try {
       val bmp = FastThumbnails.generateAsync(path, preferredPositionSeconds(video), dimension, useHwDec = false)
-        ?: return@runCatching null
+        ?: return null
       rotateIfNeeded(video, bmp)
-    }.getOrNull()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Single-frame thumbnail failed for ${video.displayName}: ${e.message}")
+      null
+    }
   }
 
   private suspend fun selectFastThumbnail(video: Video, path: String, dimension: Int): Bitmap? {
@@ -401,114 +462,97 @@ class ThumbnailRepository(
     return best
   }
 
-  private suspend fun generateWithMediaStore(
+  private suspend fun loadFromMediaStore(
     video: Video,
     dimension: Int,
   ): Bitmap? {
     // MediaStore only works for local files, not network URLs
     if (isNetworkUrl(video.path)) {
-      android.util.Log.w("ThumbnailRepository", "Cannot use MediaStore for network URL: ${video.path}")
       return null
     }
-    
-    return withContext(Dispatchers.IO) {
-      // Try MediaStore first
-      val mediaStoreThumbnail = runCatching {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-          // Use modern API for Android Q+
-          // Build proper MediaStore content URI
-          val contentUri = android.content.ContentUris.withAppendedId(
+
+    return try {
+      if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        val contentUri =
+          android.content.ContentUris.withAppendedId(
             android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            video.id
+            video.id,
           )
-          android.util.Log.d("ThumbnailRepository", "Generating MediaStore thumbnail for ${video.displayName} using loadThumbnail")
-          val thumbnail = context.contentResolver.loadThumbnail(
-            contentUri,
-            android.util.Size(dimension, dimension),
-            null
-          )
-          android.util.Log.d("ThumbnailRepository", "MediaStore thumbnail generated successfully for ${video.displayName}")
-          thumbnail
-        } else {
-          // Use legacy API for older versions
-          android.util.Log.d("ThumbnailRepository", "Generating MediaStore thumbnail for ${video.displayName} using getThumbnail")
-          @Suppress("DEPRECATION")
-          val thumbnail = android.provider.MediaStore.Video.Thumbnails.getThumbnail(
+        context.contentResolver.loadThumbnail(
+          contentUri,
+          android.util.Size(dimension, dimension),
+          null,
+        )
+      } else {
+        @Suppress("DEPRECATION")
+        val thumbnail =
+          android.provider.MediaStore.Video.Thumbnails.getThumbnail(
             context.contentResolver,
             video.id,
             android.provider.MediaStore.Video.Thumbnails.MINI_KIND,
-            null
+            null,
+          ) ?: return null
+        val scaled =
+          Bitmap.createScaledBitmap(
+            thumbnail,
+            dimension,
+            (dimension * thumbnail.height) / thumbnail.width,
+            true,
           )
-          if (thumbnail != null) {
-            // Scale to desired dimension
-            val scaled = Bitmap.createScaledBitmap(
-              thumbnail,
-              dimension,
-              (dimension * thumbnail.height) / thumbnail.width,
-              true
-            )
-            if (scaled != thumbnail) {
-              thumbnail.recycle()
-            }
-            android.util.Log.d("ThumbnailRepository", "MediaStore thumbnail generated successfully for ${video.displayName}")
-            rotateIfNeeded(video, scaled)
-          } else {
-            android.util.Log.w("ThumbnailRepository", "MediaStore returned null thumbnail for ${video.displayName}")
-            null
-          }
-        }
-      }.onFailure { e ->
-        android.util.Log.w("ThumbnailRepository", "MediaStore thumbnail failed for ${video.displayName}, will try ThumbnailUtils: ${e.message}")
-      }.getOrNull()
-      
-      // If MediaStore failed, try ThumbnailUtils as last resort
-      if (mediaStoreThumbnail != null) {
-        return@withContext mediaStoreThumbnail
+        if (scaled != thumbnail) thumbnail.recycle()
+        rotateIfNeeded(video, scaled)
       }
-      
-      // Fallback to ThumbnailUtils (extracts directly from file)
-      runCatching {
-        android.util.Log.d("ThumbnailRepository", "Generating thumbnail using ThumbnailUtils for ${video.displayName}")
-        val file = java.io.File(video.path)
-        if (!file.exists()) {
-          android.util.Log.e("ThumbnailRepository", "File does not exist: ${video.path}")
-          return@runCatching null
-        }
-        
-        val thumbnail = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "MediaStore thumbnail failed for ${video.displayName}: ${e.message}")
+      null
+    }
+  }
+
+  private suspend fun loadWithThumbnailUtils(
+    video: Video,
+    dimension: Int,
+  ): Bitmap? {
+    val file = File(video.path)
+    if (!file.exists()) return null
+
+    return try {
+      val thumbnail =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
           android.media.ThumbnailUtils.createVideoThumbnail(
             file,
             android.util.Size(dimension, dimension),
-            null
+            null,
           )
         } else {
           @Suppress("DEPRECATION")
           android.media.ThumbnailUtils.createVideoThumbnail(
             video.path,
-            android.provider.MediaStore.Video.Thumbnails.MINI_KIND
+            android.provider.MediaStore.Video.Thumbnails.MINI_KIND,
           )?.let { thumb ->
-            // Scale to desired dimension
             Bitmap.createScaledBitmap(
               thumb,
               dimension,
               (dimension * thumb.height) / thumb.width,
-              true
+              true,
             ).also {
               if (it != thumb) thumb.recycle()
             }
           }
         }
-        
-        if (thumbnail != null) {
-          android.util.Log.d("ThumbnailRepository", "ThumbnailUtils thumbnail generated successfully for ${video.displayName}")
-          rotateIfNeeded(video, thumbnail)
-        } else {
-          android.util.Log.e("ThumbnailRepository", "ThumbnailUtils returned null for ${video.displayName}")
-          null
-        }
-      }.onFailure { e ->
-        android.util.Log.e("ThumbnailRepository", "ThumbnailUtils thumbnail generation failed for ${video.displayName}", e)
-      }.getOrNull()
+
+      if (thumbnail != null) {
+        rotateIfNeeded(video, thumbnail)
+      } else {
+        Log.w(TAG, "ThumbnailUtils returned null for ${video.displayName}")
+        null
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "ThumbnailUtils failed for ${video.displayName}: ${e.message}")
+      null
     }
   }
 
@@ -547,5 +591,9 @@ class ThumbnailRepository(
       md.update(";".toByteArray())
     }
     return md.digest().joinToString("") { b -> "%02x".format(b) }
+  }
+
+  private companion object {
+    const val TAG = "ThumbnailRepository"
   }
 }

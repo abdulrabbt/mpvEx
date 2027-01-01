@@ -74,7 +74,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -89,14 +88,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.marlboroadvance.mpvex.domain.media.model.Video
-import app.marlboroadvance.mpvex.domain.thumbnail.ThumbnailRepository
 import app.marlboroadvance.mpvex.preferences.AppearancePreferences
 import app.marlboroadvance.mpvex.preferences.BrowserPreferences
 import app.marlboroadvance.mpvex.preferences.FolderViewMode
@@ -148,7 +145,6 @@ import my.nanihadesuka.compose.ScrollbarSelectionMode
 import my.nanihadesuka.compose.ScrollbarSettings
 import org.koin.compose.koinInject
 import java.io.File
-import kotlin.math.roundToInt
 
 private const val SCROLLBAR_VISIBLE_AFTER_SCROLL_MS = 5_000L
 
@@ -190,35 +186,32 @@ data class VideoListScreen(
     // Sorting
     val videoSortType by browserPreferences.videoSortType.collectAsState()
     val videoSortOrder by browserPreferences.videoSortOrder.collectAsState()
-    // Sorting ~2.5k videos is too much work for the composition thread; keep the
-    // loading spinner animating while it runs on the default dispatcher.
-    val sortedVideosWithInfo by
-      produceState(
-        initialValue = emptyList<VideoWithPlaybackInfo>(),
-        videos,
-        videosWithPlaybackInfo,
-        videoSortType,
-        videoSortOrder,
-      ) {
-        value =
-          withContext(Dispatchers.Default) {
-            if (videos.isEmpty() && videosWithPlaybackInfo.isEmpty()) {
-              emptyList()
-            } else {
-              val infoById = videosWithPlaybackInfo.associateBy { it.video.id }
-              val baseVideos = if (videosWithPlaybackInfo.isNotEmpty()) {
-                videosWithPlaybackInfo.map { it.video }
-              } else {
-                videos
-              }
-              val sortedVideos = SortUtils.sortVideos(baseVideos, videoSortType, videoSortOrder)
-              // Maintain the playback info mapping — O(1) lookup per item
-              sortedVideos.map { video ->
-                infoById[video.id] ?: VideoWithPlaybackInfo(video)
-              }
-            }
-          }
+    // Sorting a large library is kept off the composition thread. Unlike produceState, this
+    // deliberately retains the previous ordering while a new one is computed, so watch-history
+    // or metadata updates never flash the full-screen spinner back over an already-visible list.
+    var sortedVideos by remember { mutableStateOf(emptyList<Video>()) }
+    LaunchedEffect(videos, videoSortType, videoSortOrder) {
+      val sortStartedAt = android.os.SystemClock.uptimeMillis()
+      sortedVideos =
+        withContext(Dispatchers.Default) {
+          SortUtils.sortVideos(videos, videoSortType, videoSortOrder)
+        }
+      android.util.Log.d(
+        "VideoListScreen",
+        "Sorted ${videos.size} videos in ${android.os.SystemClock.uptimeMillis() - sortStartedAt} ms " +
+          "(+${android.os.SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis()} ms since process start)",
+      )
+    }
+    val sortedVideosWithInfo = remember(sortedVideos, videosWithPlaybackInfo) {
+      if (sortedVideos.isEmpty()) {
+        emptyList()
+      } else {
+        val infoByPath = videosWithPlaybackInfo.associateBy { it.video.path }
+        sortedVideos.map { video ->
+          infoByPath[video.path]?.copy(video = video) ?: VideoWithPlaybackInfo(video)
+        }
       }
+    }
 
     var isSearching by rememberSaveable { mutableStateOf(false) }
     val searchFieldState = rememberTextFieldState()
@@ -242,7 +235,7 @@ data class VideoListScreen(
           sortedVideosWithInfo
         }
       }
-    val isSorting = videos.isNotEmpty() && sortedVideosWithInfo.isEmpty()
+    val isSorting = videos.isNotEmpty() && sortedVideos.isEmpty()
 
     LaunchedEffect(isSearching) {
       if (isSearching) {
@@ -364,7 +357,13 @@ data class VideoListScreen(
       }
     }
 
-    // Listen for lifecycle resume events to refresh playback progress when returning from player
+    // Returning from the player or another app: re-read the existing MediaStore index (no
+    // full-storage scan) so new downloads appear and watch progress is up to date.
+    // Also check when this screen re-enters composition (tab switch / backstack), since a
+    // retained ViewModel can miss an ON_RESUME that happened on a different tab.
+    LaunchedEffect(viewModel) {
+      viewModel.refreshIfStale()
+    }
     DisposableEffect(lifecycleOwner) {
       // The all-videos view can enter composition after MainScreen is already RESUMED.
       // Only skip the initial resume when the screen is being newly shown.
@@ -375,7 +374,7 @@ data class VideoListScreen(
             if (isFirstResume) {
               isFirstResume = false
             } else {
-              viewModel.refreshPlaybackInfo()
+              viewModel.refreshFromMediaStore()
             }
           }
         }
@@ -557,8 +556,7 @@ data class VideoListScreen(
           // Preserve the list/grid scroll state while the history panel replaces the list.
           saveableStateHolder.SaveableStateProvider("video_list") {
             VideoListContent(
-              folderId = bucketId ?: "all_videos",
-              videosWithInfo = visibleVideosWithInfo,
+        videosWithInfo = visibleVideosWithInfo,
               isLoading = isLoading,
               hasCompletedInitialLoad = hasCompletedInitialLoad,
               isRefreshing = isRefreshing,
@@ -779,7 +777,6 @@ data class VideoListScreen(
 
 @Composable
 private fun VideoListContent(
-  folderId: String,
   videosWithInfo: List<VideoWithPlaybackInfo>,
   isLoading: Boolean,
   hasCompletedInitialLoad: Boolean,
@@ -799,7 +796,6 @@ private fun VideoListContent(
   emptyMessage: String = "Videos you add to this folder will appear here",
   selectionDisabled: Boolean = false,
 ) {
-  val thumbnailRepository = koinInject<ThumbnailRepository>()
   val gesturePreferences = koinInject<GesturePreferences>()
   val browserPreferences = koinInject<BrowserPreferences>()
   val mediaLayoutMode by browserPreferences.mediaLayoutMode.collectAsState()
@@ -810,27 +806,11 @@ private fun VideoListContent(
   val videoGridColumns = if (isLandscape) videoGridColumnsLandscape else videoGridColumnsPortrait
   val tapThumbnailToSelect by gesturePreferences.tapThumbnailToSelect.collectAsState()
   val showSubtitleIndicator by browserPreferences.showSubtitleIndicator.collectAsState()
-  val showVideoThumbnails by browserPreferences.showVideoThumbnails.collectAsState()
-  val density = LocalDensity.current
   val navigationBarHeight = app.marlboroadvance.mpvex.ui.browser.LocalNavigationBarHeight.current
-  // Must match the thumbnail size logic inside `VideoCard` for this screen,
-  // otherwise the cache keys won't line up and the UI won't receive updates.
-  val thumbWidthDp = if (mediaLayoutMode == MediaLayoutMode.GRID) 160.dp else 128.dp
-  val aspect = 16f / 9f
-  val thumbWidthPx = with(density) { thumbWidthDp.roundToPx() }
-  val thumbHeightPx = (thumbWidthPx / aspect).roundToInt()
-
-  LaunchedEffect(folderId, showVideoThumbnails, videosWithInfo.size, thumbWidthPx, thumbHeightPx) {
-    if (showVideoThumbnails && videosWithInfo.isNotEmpty()) {
-      kotlinx.coroutines.delay(350)
-      thumbnailRepository.startFolderThumbnailGeneration(
-        folderId = folderId,
-        videos = videosWithInfo.map { it.video },
-        widthPx = thumbWidthPx,
-        heightPx = thumbHeightPx,
-      )
-    }
-  }
+  // Thumbnails are requested lazily by each visible VideoCard (after a short settle delay)
+  // instead of sequentially prefetching the entire folder. This mirrors a gallery: the list
+  // paints instantly, visible cells fill in first, and off-screen work never competes with
+  // scrolling or startup.
 
   val showLoading = (isLoading || isSorting) && videosWithInfo.isEmpty()
   val showEmpty = videosWithInfo.isEmpty() && !isLoading && (hasCompletedInitialLoad || videosWereDeletedOrMoved)
@@ -1009,7 +989,7 @@ private fun VideoListContent(
                 isGridMode = mediaLayoutMode == MediaLayoutMode.GRID,
                 gridColumns = videoGridColumns,
                 showSubtitleIndicator = showSubtitleIndicator,
-                allowThumbnailGeneration = false,
+                allowThumbnailGeneration = true,
               )
             }
             }
@@ -1073,7 +1053,7 @@ private fun VideoListContent(
                   },
                   isGridMode = false,
                   showSubtitleIndicator = showSubtitleIndicator,
-                  allowThumbnailGeneration = false,
+                  allowThumbnailGeneration = true,
                 )
               }
             }

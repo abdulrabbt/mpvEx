@@ -126,20 +126,27 @@ object VideoScanUtils {
                 val folderSkipCache = mutableMapOf<String, Boolean>()
                 while (cursor.moveToNext()) {
                     val path = cursor.getString(dataColumn) ?: continue
-                    val file = File(path)
-                    if (!file.exists()) continue
+                    // Trust the MediaStore index here. Calling File.exists() for every row
+                    // turns this single cursor pass into thousands of synchronous stat calls
+                    // and was a large part of the first-open delay on big libraries.
+                    val parentPath = path.substringBeforeLast('/', "").trimEnd('/')
+                    if (parentPath.isEmpty()) continue
+                    val fileName = path.substringAfterLast('/')
+                    if (fileName.isEmpty()) continue
 
-                    val parentPath = file.parent?.trimEnd('/') ?: continue
                     if (normalizedFolder != null) {
                         // Only direct children of the requested folder
                         if (parentPath != normalizedFolder) continue
-                    } else if (folderSkipCache.getOrPut(parentPath) { FileFilterUtils.shouldSkipFolder(File(parentPath)) }) {
-                        continue
+                    } else {
+                        val folderName = parentPath.substringAfterLast('/')
+                        if (folderSkipCache.getOrPut(parentPath) { FileFilterUtils.shouldSkipFolderName(folderName) }) {
+                            continue
+                        }
                     }
 
                     val id = cursor.getLong(idColumn)
-                    val displayName = cursor.getString(nameColumn)
-                    val title = file.nameWithoutExtension
+                    val displayName = cursor.getString(nameColumn) ?: fileName
+                    val title = displayName.substringBeforeLast('.', displayName)
                     val size = cursor.getLong(sizeColumn)
                     val duration = cursor.getLong(durationColumn)
                     val dateModified = cursor.getLong(dateModifiedColumn)
@@ -167,7 +174,7 @@ object VideoScanUtils {
                         dateAdded = dateAdded,
                         mimeType = mimeType,
                         bucketId = normalizedFolder ?: parentPath,
-                        bucketDisplayName = File(normalizedFolder ?: parentPath).name,
+                        bucketDisplayName = (normalizedFolder ?: parentPath).substringAfterLast('/'),
                         width = width,
                         height = height,
                         fps = 0f,

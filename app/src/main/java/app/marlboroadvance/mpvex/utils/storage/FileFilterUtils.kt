@@ -47,12 +47,18 @@ object FileFilterUtils {
   /**
    * Checks if a folder should be skipped during scanning
    */
+  fun shouldSkipFolderName(folderName: String): Boolean {
+    val name = folderName.lowercase()
+    return name.isEmpty() || name.startsWith(".") || SKIP_FOLDERS.contains(name)
+  }
+
+  /**
+   * Full filesystem check. Prefer [shouldSkipFolderName] when the source is MediaStore:
+   * MediaStore already excludes directories marked with `.nomedia`, and checking the
+   * filesystem for every folder turns a fast index query into hundreds of stat calls.
+   */
   fun shouldSkipFolder(folder: File): Boolean {
-    val name = folder.name.lowercase()
-    if (name.startsWith(".") || SKIP_FOLDERS.contains(name)) {
-      return true
-    }
-    return hasNoMediaFile(folder)
+    return shouldSkipFolderName(folder.name) || hasNoMediaFile(folder)
   }
 
   /**

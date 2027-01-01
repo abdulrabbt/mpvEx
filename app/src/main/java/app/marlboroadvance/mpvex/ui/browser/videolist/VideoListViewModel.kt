@@ -57,9 +57,14 @@ class VideoListViewModel(
   private val foldersPreferences: FoldersPreferences by inject()
   // Using MediaFileRepository singleton directly
 
-  // Instant lookup from VideoStatCache (0ms when preloaded or in memory)
-  private val initialEntry = bucketId?.let { VideoStatCache.load(application, it) }
-  private val initialVideos = initialEntry?.videos ?: emptyList()
+  // Memory-only lookup. Disk parsing happens in the IO bootstrap below so constructing the
+  // ViewModel (on the main thread) never streams a large folder JSON.
+  private val cacheKey = bucketId ?: VideoStatCache.ALL_VIDEOS_KEY
+  private val initialEntry = VideoStatCache.peek(cacheKey)
+  private val initialVideos =
+    initialEntry?.videos?.let { cached ->
+      if (bucketId == null) cached.filter { it.bucketId !in foldersPreferences.blacklistedFolders.get() } else cached
+    } ?: emptyList()
 
   private val _videos = MutableStateFlow(initialVideos)
   val videos: StateFlow<List<Video>> = _videos.asStateFlow()
@@ -107,28 +112,64 @@ class VideoListViewModel(
   // Single tracked job to prevent concurrent load race conditions
   private var loadJob: Job? = null
 
+  // Playback info is loaded in a separate cancellable job. A generation counter prevents a
+  // slow watch-history read from overwriting the UI with an older snapshot after the video
+  // list has been replaced (for example by metadata enrichment).
+  private var playbackInfoJob: Job? = null
+  @Volatile
+  private var videosGeneration = 0L
+
   private var cachedFolderLastModified: Long = 0L
+
+  // Timestamp of the most recent MediaStore refresh request. When this screen re-enters
+  // composition (tab switch or backstack) after a while, refreshIfStale() uses it to avoid
+  // showing a list that missed a download without re-querying on every recomposition.
+  @Volatile
+  private var lastMediaRefreshRequestAt = 0L
 
   private val tag = "VideoListViewModel"
 
   init {
     previousVideoCount = initialVideos.size
+    lastMediaRefreshRequestAt = android.os.SystemClock.elapsedRealtime()
+    Log.d(tag, "VM created (+${sinceProcessStartMs()} ms since process start), memory cache=${initialVideos.size}")
 
-    if (initialVideos.isNotEmpty()) {
-      cachedFolderLastModified = initialEntry?.folderLastModified ?: 0L
+    // Paint from the last persisted snapshot as soon as it can be parsed off the main thread.
+    // Then reconcile with MediaStore after the first frame has settled. Without a snapshot
+    // (fresh install) the MediaStore read starts immediately, exactly like a gallery app.
+    viewModelScope.launch(Dispatchers.IO) {
+      var loadedFromCache = initialVideos.isNotEmpty()
 
-      // Load playback info for cached items immediately in background
-      viewModelScope.launch(Dispatchers.IO) {
-        loadPlaybackInfo(initialVideos)
+      if (loadedFromCache) {
+        cachedFolderLastModified = initialEntry?.folderLastModified ?: 0L
+        refreshPlaybackInfoAsync(initialVideos)
+        Log.d(tag, "Using in-memory list (+${sinceProcessStartMs()} ms)")
+      } else {
+        val entry = VideoStatCache.load(getApplication(), cacheKey)
+        val cached = entry?.videos?.let { videos ->
+          if (bucketId == null) {
+            val blacklist = foldersPreferences.blacklistedFolders.get()
+            videos.filter { it.bucketId !in blacklist }
+          } else {
+            videos
+          }
+        } ?: emptyList()
+
+        if (cached.isNotEmpty() && _videos.value.isEmpty()) {
+          cachedFolderLastModified = entry?.folderLastModified ?: 0L
+          applyCachedVideos(cached)
+          refreshPlaybackInfoAsync(cached)
+          loadedFromCache = true
+          Log.d(tag, "Disk cache painted ${cached.size} videos (+${sinceProcessStartMs()} ms)")
+        }
       }
 
-      // Defer background media sync by 400ms so navigation transition completes at full 120fps with zero contention
-      viewModelScope.launch(Dispatchers.IO) {
+      if (loadedFromCache) {
+        // Defer background media sync so the cached list's first frame is not contested.
         delay(400)
-        loadVideos(isBackgroundRefresh = true)
       }
-    } else {
-      loadVideos(isBackgroundRefresh = false)
+      Log.d(tag, "Starting MediaStore refresh from cache=$loadedFromCache (+${sinceProcessStartMs()} ms)")
+      loadVideos(isBackgroundRefresh = loadedFromCache)
     }
 
     // Listen for global media library changes and refresh silently in background
@@ -153,6 +194,8 @@ class VideoListViewModel(
     cachedFolderLastModified = 0L // Force full stat refresh
     if (bucketId != null) {
       VideoStatCache.invalidate(bucketId)
+    } else {
+      VideoStatCache.invalidate(VideoStatCache.ALL_VIDEOS_KEY)
     }
     _isLoading.value = true
     viewModelScope.launch(Dispatchers.IO) {
@@ -166,17 +209,39 @@ class VideoListViewModel(
    * without clearing cache, rescanning disk, or showing a loading indicator.
    */
   fun refreshPlaybackInfo() {
-    viewModelScope.launch(Dispatchers.IO) {
-      val currentVideos = _videos.value
-      if (currentVideos.isNotEmpty()) {
-        loadPlaybackInfo(currentVideos)
-      } else {
-        loadVideos(isBackgroundRefresh = false)
-      }
+    val currentVideos = _videos.value
+    if (currentVideos.isNotEmpty()) {
+      refreshPlaybackInfoAsync(currentVideos)
+    } else {
+      loadVideos(isBackgroundRefresh = false)
+    }
+  }
+
+  /**
+   * Reconciles the visible list with the existing MediaStore index without starting a
+   * full-storage MediaScanner pass. Called when the app returns to the foreground, so a video
+   * downloaded and indexed by another app while this screen was in the background appears
+   * automatically. Watch progress is refreshed along with it.
+   */
+  fun refreshFromMediaStore() {
+    Log.d(tag, "Refreshing video list from MediaStore on resume")
+    loadVideos(isBackgroundRefresh = _videos.value.isNotEmpty())
+  }
+
+  /**
+   * Refreshes from MediaStore when this screen becomes visible again (for example after a
+   * tab switch) and the last index read is older than [maxAgeMs]. A fresh initial composition
+   * skips this because the ViewModel bootstrap just requested the same read.
+   */
+  fun refreshIfStale(maxAgeMs: Long = 1_500L) {
+    val now = android.os.SystemClock.elapsedRealtime()
+    if (now - lastMediaRefreshRequestAt >= maxAgeMs) {
+      refreshFromMediaStore()
     }
   }
 
   private fun loadVideos(isBackgroundRefresh: Boolean = false) {
+    lastMediaRefreshRequestAt = android.os.SystemClock.elapsedRealtime()
     // Cancel any previous in-flight load job to prevent race conditions
     loadJob?.cancel()
     loadJob = viewModelScope.launch(Dispatchers.IO) {
@@ -194,11 +259,13 @@ class VideoListViewModel(
         // no files were added, deleted, or renamed. Skip heavy rescan completely!
         if (bucketId != null && isBackgroundRefresh && currentFolderMod > 0L && (currentFolderMod == cachedFolderLastModified || VideoStatCache.isFolderStatUnchanged(bucketId, currentFolderMod)) && _videos.value.isNotEmpty() && !isMissingMetadata) {
           Log.d(tag, "Folder stat unchanged and metadata complete ($currentFolderMod), skipping rescan")
+          refreshPlaybackInfoAsync(_videos.value)
           return@launch
         }
 
         // Fast query of basic video info from MediaStore (or filesystem fallback)
         var videoList = queryVideos()
+        Log.d(tag, "MediaStore query returned ${videoList.size} videos (+${sinceProcessStartMs()} ms)")
 
         if (!isActive) return@launch
 
@@ -215,23 +282,24 @@ class VideoListViewModel(
         previousVideoCount = videoList.size
 
         if (videoList.isEmpty()) {
-          // Only trigger rescan if we have no videos at all (not even cached)
-          if (_videos.value.isEmpty()) {
-            Log.d(tag, "No videos found for bucket $bucketId - attempting media rescan")
-            triggerMediaScan()
-            delay(1000)
-            if (!isActive) return@launch
-            var retryVideoList = queryVideos()
-            if (!isActive) return@launch
+          // Retry once even when a cached list is visible. A transient empty result (for
+          // example while MediaStore is being updated) must not be accepted as "all videos
+          // were deleted" and overwrite the warm snapshot; a genuine deletion still resolves
+          // to empty after this targeted rescan + retry.
+          Log.d(tag, "No videos found for bucket $bucketId - attempting media rescan")
+          triggerMediaScan()
+          delay(1000)
+          if (!isActive) return@launch
+          var retryVideoList = queryVideos()
+          if (!isActive) return@launch
 
-            if (previousVideoCount > 0 && retryVideoList.isEmpty()) {
-              _videosWereDeletedOrMoved.value = true
-            } else if (retryVideoList.isNotEmpty()) {
-              _videosWereDeletedOrMoved.value = false
-            }
-            previousVideoCount = retryVideoList.size
-            videoList = retryVideoList
+          if (previousVideoCount > 0 && retryVideoList.isEmpty()) {
+            _videosWereDeletedOrMoved.value = true
+          } else if (retryVideoList.isNotEmpty()) {
+            _videosWereDeletedOrMoved.value = false
           }
+          previousVideoCount = retryVideoList.size
+          videoList = retryVideoList
         }
 
         if (!isActive) return@launch
@@ -258,47 +326,46 @@ class VideoListViewModel(
           }
         }
 
-        // Only enrich new, modified, or missing metadata files!
-        val finalVideos = if (needsEnrichment.isNotEmpty() && needsMetadata) {
+        // Publish the scanned list immediately. Watch history and optional metadata extraction
+        // are enrichments: they must never gate the first frame, otherwise opening a library
+        // with thousands of videos feels like a loading screen instead of a gallery.
+        if (_videos.value != reconciledVideos) {
+          publishVideos(reconciledVideos)
+          // Only rewrite the persisted snapshot when something actually changed. A normal
+          // resume or startup refresh usually returns the same list; skipping the multi-MB
+          // cache write keeps that path cheap (and avoids IO competing with thumbnails).
+          saveToCache(reconciledVideos, currentFolderMod)
+          Log.d(tag, "List published with ${reconciledVideos.size} videos (+${sinceProcessStartMs()} ms)")
+        } else {
+          Log.d(tag, "List unchanged (${reconciledVideos.size} videos, +${sinceProcessStartMs()} ms)")
+        }
+        _isLoading.value = false
+        _hasCompletedInitialLoad.value = true
+        refreshPlaybackInfoAsync(reconciledVideos)
+
+        // Only enrich new, modified, or missing metadata files, after the list is visible.
+        if (needsEnrichment.isNotEmpty() && needsMetadata) {
           val enrichedNew = MetadataRetrieval.enrichVideosIfNeeded(
             context = getApplication(),
             videos = needsEnrichment,
             browserPreferences = browserPreferences,
-            metadataCache = metadataCache
+            metadataCache = metadataCache,
           ).associateBy { it.path }
-          reconciledVideos.map { enrichedNew[it.path] ?: it }
-        } else {
-          reconciledVideos
-        }
 
-        if (!isActive) return@launch
+          if (!isActive) return@launch
 
-        // Save updated list and folder stat directly to the JSON stat file
-        if (bucketId != null) {
-          cachedFolderLastModified = currentFolderMod
-          VideoStatCache.save(getApplication(), bucketId, currentFolderMod, finalVideos)
-        }
-
-        // Check if video list actually changed (including metadata fields like fps, subtitles, resolution)
-        val hasChanged = _videos.value != finalVideos
-
-        if (hasChanged || _videosWithPlaybackInfo.value.isEmpty()) {
-          _videos.value = finalVideos
-          val existingInfoMap = _videosWithPlaybackInfo.value.associateBy { it.video.path }
-          _videosWithPlaybackInfo.value = finalVideos.map { v ->
-            val prev = existingInfoMap[v.path]
-            if (prev != null) {
-              prev.copy(video = v)
-            } else {
-              VideoWithPlaybackInfo(v)
-            }
+          val finalVideos = reconciledVideos.map { enrichedNew[it.path] ?: it }
+          if (finalVideos != _videos.value) {
+            publishVideos(finalVideos)
+            refreshPlaybackInfoAsync(finalVideos)
+            saveToCache(finalVideos, currentFolderMod)
           }
-          loadPlaybackInfo(finalVideos)
         }
       } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
         Log.e(tag, "Error loading videos for bucket $bucketId", e)
         if (_videos.value.isEmpty()) {
+          videosGeneration++
           _videos.value = emptyList()
           _videosWithPlaybackInfo.value = emptyList()
         }
@@ -321,16 +388,77 @@ class VideoListViewModel(
   private suspend fun queryVideos(): List<Video> =
     if (bucketId == null) {
       val blacklist = foldersPreferences.blacklistedFolders.get()
-      MediaFileRepository.getAllVideos(getApplication()).filter { it.bucketId !in blacklist }
+      // Propagate MediaStore failures so loadVideos keeps the cached list instead of
+      // publishing an empty library and overwriting the snapshot.
+      MediaFileRepository.getAllVideos(getApplication(), propagateErrors = true)
+        .filter { it.bucketId !in blacklist }
     } else {
       MediaFileRepository.getVideosInFolder(getApplication(), bucketId)
     }
 
-  private suspend fun loadPlaybackInfo(videos: List<Video>) {
-    val videosWithInfo =
-      videos.map { video ->
-        val playbackState = playbackStateRepository.getVideoDataByTitle(MediaIdentifier.forLocalPath(video.path))
-        val watchedThreshold = browserPreferences.watchedThreshold.get()
+  private fun applyCachedVideos(cached: List<Video>) {
+    videosGeneration++
+    previousVideoCount = cached.size
+    _videos.value = cached
+    _videosWithPlaybackInfo.value = cached.map { VideoWithPlaybackInfo(it) }
+    _isLoading.value = false
+    _hasCompletedInitialLoad.value = true
+  }
+
+  /** Replaces the list while keeping already-computed watch progress for unchanged paths. */
+  private fun publishVideos(videos: List<Video>) {
+    videosGeneration++
+    val existingInfoMap = _videosWithPlaybackInfo.value.associateBy { it.video.path }
+    _videos.value = videos
+    _videosWithPlaybackInfo.value = videos.map { video ->
+      existingInfoMap[video.path]?.copy(video = video) ?: VideoWithPlaybackInfo(video)
+    }
+  }
+
+  private fun saveToCache(videos: List<Video>, folderLastModified: Long) {
+    if (bucketId != null) {
+      cachedFolderLastModified = folderLastModified
+      VideoStatCache.save(getApplication(), bucketId, folderLastModified, videos)
+    } else {
+      VideoStatCache.saveAllVideos(getApplication(), videos)
+    }
+  }
+
+  private fun refreshPlaybackInfoAsync(videos: List<Video>) {
+    playbackInfoJob?.cancel()
+    if (videos.isEmpty()) {
+      _videosWithPlaybackInfo.value = emptyList()
+      return
+    }
+    val generation = videosGeneration
+    playbackInfoJob = viewModelScope.launch(Dispatchers.IO) {
+      try {
+        val info = buildPlaybackInfo(videos)
+        if (generation == videosGeneration) {
+          _videosWithPlaybackInfo.value = info
+        }
+      } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(tag, "Error loading playback info", e)
+      }
+    }
+  }
+
+  /**
+   * Builds watch-progress data using one playback-state query and one preferences read for the
+   * whole list. The previous implementation issued a Room query per video, which meant thousands
+   * of sequential IPC/DB round-trips while the list was already visible.
+   */
+  private suspend fun buildPlaybackInfo(videos: List<Video>): List<VideoWithPlaybackInfo> {
+    val playbackStates =
+      playbackStateRepository.getAllPlaybackStates().associateBy { it.mediaTitle }
+    val watchedThreshold = browserPreferences.watchedThreshold.get()
+    val thresholdMillis = appearancePreferences.unplayedOldVideoDays.get() * 24 * 60 * 60 * 1000L
+    val now = System.currentTimeMillis()
+
+    return videos.map { video ->
+        val playbackState = playbackStates[MediaIdentifier.forLocalPath(video.path)]
 
         // Calculate watch progress (0.0 to 1.0)
         val durationSeconds = if (playbackState != null) {
@@ -356,14 +484,8 @@ class VideoListViewModel(
         //   1. It has no playback state (never been played), AND
         //   2. It was added/modified within the configured threshold days.
         val isUnplayed = playbackState == null
-        val isOldAndUnplayed = if (isUnplayed) {
-          val thresholdDays = appearancePreferences.unplayedOldVideoDays.get()
-          val thresholdMillis = thresholdDays * 24 * 60 * 60 * 1000L
-          val videoAge = System.currentTimeMillis() - (video.dateModified * 1000L)
-          videoAge <= thresholdMillis
-        } else {
-          false
-        }
+        val videoAge = now - (video.dateModified * 1000L)
+        val isOldAndUnplayed = isUnplayed && videoAge <= thresholdMillis
 
         val isWatched = if (playbackState != null) {
           if (durationSeconds > 0) {
@@ -386,8 +508,10 @@ class VideoListViewModel(
           isWatched = isWatched,
         )
       }
-    _videosWithPlaybackInfo.value = videosWithInfo
   }
+
+  private fun sinceProcessStartMs(): Long =
+    android.os.SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis()
 
   private suspend fun triggerMediaScan() = withContext(Dispatchers.IO) {
     try {

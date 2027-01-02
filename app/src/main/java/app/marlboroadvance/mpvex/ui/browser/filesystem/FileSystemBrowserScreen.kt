@@ -1034,40 +1034,14 @@ private fun FileSystemBrowserContent(
 ) {
   val gesturePreferences = koinInject<GesturePreferences>()
   val browserPreferences = koinInject<BrowserPreferences>()
-  val thumbnailRepository = koinInject<app.marlboroadvance.mpvex.domain.thumbnail.ThumbnailRepository>()
   val tapThumbnailToSelect by gesturePreferences.tapThumbnailToSelect.collectAsState()
-  val showVideoThumbnails by browserPreferences.showVideoThumbnails.collectAsState()
-
-  // Calculate thumbnail dimensions for list mode
-  val thumbWidthDp = 160.dp
-  val density = androidx.compose.ui.platform.LocalDensity.current
-  val aspect = 16f / 9f
-  val thumbWidthPx = with(density) { thumbWidthDp.roundToPx() }
-  val thumbHeightPx = ((thumbWidthPx.toFloat() / aspect).toInt())
 
   val folders = items.filterIsInstance<FileSystemItem.Folder>()
   val videos = items.filterIsInstance<FileSystemItem.VideoFile>().map { it.video }
 
-  // Create a unique folderId based on the current directories
-  val folderId = remember(folders, isAtRoot, breadcrumbs) {
-    if (isAtRoot && breadcrumbs.isEmpty()) {
-      "filesystem_root"
-    } else {
-      breadcrumbs.lastOrNull()?.fullPath ?: "filesystem_${breadcrumbs.size}"
-    }
-  }
-
-  // Generate thumbnails sequentially
-  LaunchedEffect(folderId, showVideoThumbnails, videos.size, thumbWidthPx, thumbHeightPx) {
-    if (showVideoThumbnails && videos.isNotEmpty()) {
-      thumbnailRepository.startFolderThumbnailGeneration(
-        folderId = folderId,
-        videos = videos,
-        widthPx = thumbWidthPx,
-        heightPx = thumbHeightPx,
-      )
-    }
-  }
+  // Thumbnails are generated lazily by visible VideoCards through ThumbnailRepository's
+  // bounded queue. Prefetching the whole directory here queued far more decode work than
+  // the screen could show and slowed down scrolling on large folders.
 
   when {
     isLoading -> {

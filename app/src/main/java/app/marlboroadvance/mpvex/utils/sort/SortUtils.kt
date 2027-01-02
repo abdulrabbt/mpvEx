@@ -18,7 +18,7 @@ object SortUtils {
   ): List<Video> {
     val sorted =
       when (sortType) {
-        VideoSortType.Title -> videos.sortedWith { t1, t2 -> NaturalOrderComparator.DEFAULT.compare(t1.displayName, t2.displayName) }
+        VideoSortType.Title -> sortNatural(videos, pathOf = { it.path }, textOf = { it.displayName })
         VideoSortType.Duration -> videos.sortedBy { it.duration }
         VideoSortType.Date -> videos.sortedBy { it.dateModified }
         VideoSortType.Size -> videos.sortedBy { it.size }
@@ -36,7 +36,7 @@ object SortUtils {
   ): List<VideoFolder> {
     val sorted =
       when (sortType) {
-        FolderSortType.Title -> folders.sortedWith { t1, t2 -> NaturalOrderComparator.DEFAULT.compare(t1.name, t2.name) }
+        FolderSortType.Title -> sortNatural(folders, pathOf = { it.path }, textOf = { it.name })
         FolderSortType.Date -> folders.sortedBy { it.lastModified }
         FolderSortType.Size -> folders.sortedBy { it.totalSize }
         FolderSortType.VideoCount -> folders.sortedBy { it.videoCount }
@@ -60,7 +60,7 @@ object SortUtils {
     // Sort folders
     val sortedFolders =
       when (sortType) {
-        FolderSortType.Title -> folders.sortedWith { t1, t2 -> NaturalOrderComparator.DEFAULT.compare(t1.name, t2.name) }
+        FolderSortType.Title -> sortNatural(folders, pathOf = { it.path }, textOf = { it.name })
         FolderSortType.Date -> folders.sortedBy { it.lastModified }
         FolderSortType.Size -> folders.sortedBy { it.totalSize }
         FolderSortType.VideoCount -> folders.sortedBy { it.videoCount }
@@ -69,7 +69,7 @@ object SortUtils {
     // Sort videos (by corresponding properties)
     val sortedVideos =
       when (sortType) {
-        FolderSortType.Title -> videos.sortedWith { t1, t2 -> NaturalOrderComparator.DEFAULT.compare(t1.name, t2.name) }
+        FolderSortType.Title -> sortNatural(videos, pathOf = { it.path }, textOf = { it.name })
         FolderSortType.Date -> videos.sortedBy { it.lastModified }
         FolderSortType.Size -> videos.sortedBy { it.video.size }
         FolderSortType.VideoCount -> videos.sortedBy { it.video.duration } // Use duration for videos
@@ -129,14 +129,31 @@ object SortUtils {
     }
 
     override fun compare(a: String, b: String): Int {
-      // Normalize non-ASCII decimal digits so mixed-script names compare consistently.
-      val aText = normalizeDigits(a)
-      val bText = normalizeDigits(b)
+      return compareKeys(sortKey(a), sortKey(b))
+    }
+
+    /**
+     * Pre-normalizes a display name for repeated comparisons: digits mapped to ASCII,
+     * case folded, and the result can then be reused across comparisons. Ignored characters
+     * stay in the key because whitespace between digits must break a number run; [compareKeys]
+     * still skips them at the same points as [compare].
+     */
+    fun sortKey(text: String): String {
+      val normalized = normalizeDigits(text)
+      val out = StringBuilder(normalized.length)
+      for (c in normalized) {
+        out.append(if (ignoreCase) c.lowercaseChar() else c)
+      }
+      return out.toString()
+    }
+
+    /** Compares strings already produced by [sortKey]. */
+    fun compareKeys(aText: String, bText: String): Int {
       var ia = 0
       var ib = 0
 
       while (true) {
-        // Skip ignored characters
+        // Skip ignored characters at token boundaries, exactly as the original comparator did.
         while (ia < aText.length && shouldSkip(aText[ia])) ia++
         while (ib < bText.length && shouldSkip(bText[ib])) ib++
 
@@ -163,8 +180,8 @@ object SortUtils {
           }
           else -> {
             // Compare single character
-            val ca = if (ignoreCase) aText[ia].lowercaseChar() else aText[ia]
-            val cb = if (ignoreCase) bText[ib].lowercaseChar() else bText[ib]
+            val ca = aText[ia]
+            val cb = bText[ib]
             val cmp = ca.compareTo(cb)
             if (cmp != 0) return cmp
             ia++
@@ -206,5 +223,25 @@ object SortUtils {
       }
       return normalized?.toString() ?: s
     }
+  }
+}
+
+/**
+ * Title sort with precomputed natural-order keys. [pathOf] must be unique per item; the cache
+ * hash map guarantees each display name is normalized once instead of once per comparison.
+ */
+private fun <T> sortNatural(
+  items: List<T>,
+  pathOf: (T) -> String,
+  textOf: (T) -> String,
+): List<T> {
+  if (items.size < 2) return items
+  val comparator = SortUtils.NaturalOrderComparator.DEFAULT
+  val keys = HashMap<String, String>(items.size)
+  for (item in items) {
+    keys[pathOf(item)] = comparator.sortKey(textOf(item))
+  }
+  return items.sortedWith { a, b ->
+    comparator.compareKeys(keys.getValue(pathOf(a)), keys.getValue(pathOf(b)))
   }
 }

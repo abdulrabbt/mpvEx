@@ -291,10 +291,26 @@ object FolderListScreen : Screen {
       onOperationComplete = { viewModel.refresh() },
     )
 
-    // Permissions
-    val permissionState = PermissionUtils.handleStoragePermission(
-      onPermissionGranted = { viewModel.refresh() },
-    )
+    // Permissions. Do not call refresh() from the initial "already granted" callback: that
+    // ran a full-storage MediaScanner pass immediately after the first MediaStore load every
+    // time the folder screen was composed. Only react to a real denied -> granted transition;
+    // the ViewModel's own cache/MediaStore bootstrap handles the initial load.
+    var wasStorageGranted by remember { mutableStateOf<Boolean?>(null) }
+    val permissionState = PermissionUtils.handleStoragePermission(onPermissionGranted = {})
+
+    LaunchedEffect(permissionState.status) {
+      val granted = permissionState.status is PermissionStatus.Granted
+      val firstObservation = wasStorageGranted == null
+      // Also cover a retained ViewModel that finished loading while permission was denied
+      // (granted from the Videos screen or Settings), so the first granted state we observe
+      // is not mistaken for "already loaded with access".
+      val finishedEmptyWhileDenied =
+        firstObservation && granted && hasCompletedInitialLoad && videoFolders.isEmpty()
+      if (granted && (wasStorageGranted == false || finishedEmptyWhileDenied)) {
+        viewModel.refreshFromMediaStore()
+      }
+      wasStorageGranted = granted
+    }
 
     // Update MainScreen about permission state
     LaunchedEffect(permissionState.status) {
@@ -311,10 +327,10 @@ object FolderListScreen : Screen {
           if (isFirstResume) {
             isFirstResume = false
           } else {
-            // Full refresh (like the video/filesystem screens) so folders that were
-            // emptied or deleted externally reconcile with the filesystem, not just
-            // recalculating new-video counts on stale data.
-            viewModel.refresh()
+            // Reconcile with MediaStore when the app returns to the foreground, but do
+            // not kick off a full-storage MediaScanner pass on every resume. Pull-to-refresh
+            // still uses refresh(), which requests the targeted scan for unindexed files.
+            viewModel.refreshFromMediaStore()
           }
         }
       }

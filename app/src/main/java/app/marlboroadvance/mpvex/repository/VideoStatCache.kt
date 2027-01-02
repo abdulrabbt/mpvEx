@@ -29,6 +29,12 @@ object VideoStatCache {
   private const val CACHE_DIR_NAME = "video_stat_cache"
   private const val BUFFER_SIZE = 16384
 
+  /**
+   * Cache key for the flat all-videos screen. Kept distinct from real folder paths so a folder
+   * cache and the global snapshot can never overwrite each other.
+   */
+  const val ALL_VIDEOS_KEY = "__all_videos__"
+
   data class VideoStatEntry(
     val folderLastModified: Long,
     val videos: List<Video>,
@@ -39,6 +45,11 @@ object VideoStatCache {
 
   // Instant in-memory cache for parsed entries (0ms access)
   private val memCache = ConcurrentHashMap<String, VideoStatEntry>()
+
+  // Serializes disk parses for one key. The app can start warming the all-videos snapshot
+  // while the first ViewModel is being created; without this, both would parse the same
+  // file and the ViewModel's copy would be wasted work.
+  private val loadLocks = ConcurrentHashMap<String, Any>()
 
   private fun getCacheDir(context: Context): File {
     val dir = File(context.filesDir, CACHE_DIR_NAME)
@@ -54,17 +65,17 @@ object VideoStatCache {
   }
 
   /**
-   * Preload folder cache in background so it's ready in memory before user taps.
+   * Returns an already-parsed entry without touching disk. ViewModel constructors use this so
+   * the first composition never blocks on JSON parsing; the disk read happens on IO instead.
    */
-  fun preload(context: Context, bucketId: String) {
-    if (!memCache.containsKey(bucketId)) {
-      load(context, bucketId)
-    }
-  }
+  fun peek(bucketId: String): VideoStatEntry? = memCache[bucketId]
 
   fun invalidate(bucketId: String) {
-    folderStatTimestamps.remove(bucketId)
-    memCache.remove(bucketId)
+    val lock = loadLocks.getOrPut(bucketId) { Any() }
+    synchronized(lock) {
+      folderStatTimestamps.remove(bucketId)
+      memCache.remove(bucketId)
+    }
   }
 
   fun clear() {
@@ -89,47 +100,52 @@ object VideoStatCache {
   fun load(context: Context, bucketId: String): VideoStatEntry? {
     memCache[bucketId]?.let { return it }
 
-    val file = getCacheFile(context, bucketId)
-    if (!file.exists() || file.length() == 0L) return null
+    val lock = loadLocks.getOrPut(bucketId) { Any() }
+    synchronized(lock) {
+      memCache[bucketId]?.let { return it }
 
-    return try {
-      FileInputStream(file).use { fis ->
-        BufferedReader(InputStreamReader(fis, Charsets.UTF_8), BUFFER_SIZE).use { br ->
-          JsonReader(br).use { reader ->
-            var folderLastModified = 0L
-            var videos: List<Video> = emptyList()
+      val file = getCacheFile(context, bucketId)
+      if (!file.exists() || file.length() == 0L) return null
 
-            reader.beginObject()
-            while (reader.hasNext()) {
-              when (reader.nextName()) {
-                "folderLastModified" -> folderLastModified = reader.nextLong()
-                "videos" -> {
-                  reader.beginArray()
-                  val list = ArrayList<Video>()
-                  while (reader.hasNext()) {
-                    list.add(readVideo(reader))
+      return try {
+        FileInputStream(file).use { fis ->
+          BufferedReader(InputStreamReader(fis, Charsets.UTF_8), BUFFER_SIZE).use { br ->
+            JsonReader(br).use { reader ->
+              var folderLastModified = 0L
+              var videos: List<Video> = emptyList()
+
+              reader.beginObject()
+              while (reader.hasNext()) {
+                when (reader.nextName()) {
+                  "folderLastModified" -> folderLastModified = reader.nextLong()
+                  "videos" -> {
+                    reader.beginArray()
+                    val list = ArrayList<Video>()
+                    while (reader.hasNext()) {
+                      list.add(readVideo(reader))
+                    }
+                    reader.endArray()
+                    videos = list
                   }
-                  reader.endArray()
-                  videos = list
+                  else -> reader.skipValue()
                 }
-                else -> reader.skipValue()
               }
-            }
-            reader.endObject()
+              reader.endObject()
 
-            if (folderLastModified > 0L) {
-              folderStatTimestamps[bucketId] = folderLastModified
-            }
+              if (folderLastModified > 0L) {
+                folderStatTimestamps[bucketId] = folderLastModified
+              }
 
-            val entry = VideoStatEntry(folderLastModified, videos)
-            memCache[bucketId] = entry
-            entry
+              val entry = VideoStatEntry(folderLastModified, videos)
+              memCache[bucketId] = entry
+              entry
+            }
           }
         }
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to stream video stat cache for $bucketId", e)
+        null
       }
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to stream video stat cache for $bucketId", e)
-      null
     }
   }
 
@@ -137,37 +153,55 @@ object VideoStatCache {
    * Atomically save folder videos and directory stat timestamp using high-speed streaming [JsonWriter].
    */
   fun save(context: Context, bucketId: String, folderLastModified: Long, videos: List<Video>) {
-    folderStatTimestamps[bucketId] = folderLastModified
-    memCache[bucketId] = VideoStatEntry(folderLastModified, videos)
-    val cacheFile = getCacheFile(context, bucketId)
-    val tempFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+    // Take the same per-key lock as load(). Otherwise an in-progress startup preload could
+    // finish parsing the old file after a refresh saved the new list and overwrite memCache
+    // with stale data. Both callers run on IO, so blocking here is acceptable.
+    val lock = loadLocks.getOrPut(bucketId) { Any() }
+    synchronized(lock) {
+      folderStatTimestamps[bucketId] = folderLastModified
+      memCache[bucketId] = VideoStatEntry(folderLastModified, videos)
+      val cacheFile = getCacheFile(context, bucketId)
+      val tempFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
 
-    try {
-      FileOutputStream(tempFile).use { fos ->
-        BufferedWriter(OutputStreamWriter(fos, Charsets.UTF_8), BUFFER_SIZE).use { bw ->
-          JsonWriter(bw).use { writer ->
-            writer.beginObject()
-            writer.name("bucketId").value(bucketId)
-            writer.name("folderLastModified").value(folderLastModified)
-            writer.name("videos").beginArray()
-            for (i in videos.indices) {
-              writeVideo(writer, videos[i])
+      try {
+        FileOutputStream(tempFile).use { fos ->
+          BufferedWriter(OutputStreamWriter(fos, Charsets.UTF_8), BUFFER_SIZE).use { bw ->
+            JsonWriter(bw).use { writer ->
+              writer.beginObject()
+              writer.name("bucketId").value(bucketId)
+              writer.name("folderLastModified").value(folderLastModified)
+              writer.name("videos").beginArray()
+              for (i in videos.indices) {
+                writeVideo(writer, videos[i])
+              }
+              writer.endArray()
+              writer.endObject()
             }
-            writer.endArray()
-            writer.endObject()
           }
         }
-      }
 
-      if (tempFile.exists()) {
-        if (cacheFile.exists()) {
-          cacheFile.delete()
+        if (tempFile.exists()) {
+          if (cacheFile.exists()) {
+            cacheFile.delete()
+          }
+          tempFile.renameTo(cacheFile)
         }
-        tempFile.renameTo(cacheFile)
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to stream-save video stat cache for $bucketId", e)
       }
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to stream-save video stat cache for $bucketId", e)
     }
+  }
+
+  /**
+   * Loads the flat all-videos snapshot (without the per-folder mtime check, which does not
+   * apply to a library-wide list). The caller still verifies it against MediaStore in the
+   * background and overwrites it when the index changes.
+   */
+  fun loadAllVideos(context: Context): List<Video>? =
+    load(context, ALL_VIDEOS_KEY)?.videos?.takeIf { it.isNotEmpty() }
+
+  fun saveAllVideos(context: Context, videos: List<Video>) {
+    save(context, ALL_VIDEOS_KEY, 0L, videos)
   }
 
   private fun readVideo(reader: JsonReader): Video {

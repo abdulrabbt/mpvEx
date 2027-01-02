@@ -78,10 +78,46 @@ object MediaFileRepository {
     var hasSubfolders: Boolean = false,
   )
 
+  private fun FolderAccumulator.toVideoFolder(): VideoFolder =
+    VideoFolder(
+      bucketId = path,
+      name = name,
+      path = path,
+      videoCount = videoCount,
+      totalSize = totalSize,
+      totalDuration = totalDuration,
+      lastModified = lastModified,
+    )
+
+  /**
+   * Adds folders discovered on SD cards / USB OTG volumes to [foldersMap]. Only non-primary
+   * volumes are walked; the primary volume is already covered by the MediaStore query.
+   */
+  private fun scanExternalVolumesInto(
+    context: Context,
+    foldersMap: MutableMap<String, FolderAccumulator>,
+  ) {
+    try {
+      val externalVolumes = StorageVolumeUtils.getExternalStorageVolumes(context)
+      for (volume in externalVolumes) {
+        val volumePath = StorageVolumeUtils.getVolumePath(volume) ?: continue
+        val volumeDir = File(volumePath)
+        if (volumeDir.exists() && volumeDir.canRead()) {
+          scanExternalVolumeShallow(volumeDir, foldersMap, maxDepth = 4)
+        }
+      }
+    } catch (e: Exception) {
+      Log.e(TAG, "Error scanning external volumes", e)
+    }
+  }
+
   /**
    * Scans storage to find all folders containing videos (fast MediaStore + shallow external fallback).
    */
-  suspend fun getAllVideoFolders(context: Context): List<VideoFolder> =
+  suspend fun getAllVideoFolders(
+    context: Context,
+    propagateErrors: Boolean = false,
+  ): List<VideoFolder> =
     withContext(Dispatchers.IO) {
       val now = System.currentTimeMillis()
       cachedFolders?.let { cached ->
@@ -125,16 +161,17 @@ object MediaFileRepository {
 
           while (cursor.moveToNext()) {
             val path = cursor.getString(dataCol) ?: continue
-            val file = File(path)
-            if (!file.exists()) continue
-
-            val folderPath = file.parent ?: continue
+            // Derive the parent from the indexed path instead of touching the filesystem for
+            // every video. MediaStore is the system gallery index; per-row exists()/stat calls
+            // and .nomedia probes made the first open scale with disk latency.
+            val folderPath = path.substringBeforeLast('/', "").trimEnd('/')
+            if (folderPath.isEmpty()) continue
+            val folderName = folderPath.substringAfterLast('/')
             val shouldSkip = folderSkipCache.getOrPut(folderPath) {
-              FileFilterUtils.shouldSkipFolder(File(folderPath))
+              FileFilterUtils.shouldSkipFolderName(folderName)
             }
             if (shouldSkip) continue
 
-            val folderFile = File(folderPath)
             val size = cursor.getLong(sizeCol)
             val duration = cursor.getLong(durationCol)
             val dateModified = cursor.getLong(dateCol)
@@ -142,7 +179,7 @@ object MediaFileRepository {
             val acc = foldersMap.getOrPut(folderPath) {
               FolderAccumulator(
                 path = folderPath,
-                name = folderFile.name,
+                name = folderName,
               )
             }
 
@@ -155,34 +192,16 @@ object MediaFileRepository {
           }
         }
       } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        if (propagateErrors) throw e
         Log.e(TAG, "Error querying MediaStore for folders", e)
       }
 
       // 2. Check external storage volumes (SD cards, USB OTG) that MediaStore might miss
-      try {
-        val externalVolumes = StorageVolumeUtils.getExternalStorageVolumes(context)
-        for (volume in externalVolumes) {
-          val volumePath = StorageVolumeUtils.getVolumePath(volume) ?: continue
-          val volumeDir = File(volumePath)
-          if (volumeDir.exists() && volumeDir.canRead()) {
-            scanExternalVolumeShallow(volumeDir, foldersMap, maxDepth = 4)
-          }
-        }
-      } catch (e: Exception) {
-        Log.e(TAG, "Error scanning external volumes", e)
-      }
+      scanExternalVolumesInto(context, foldersMap)
 
-      val result = foldersMap.values.map { acc ->
-        VideoFolder(
-          bucketId = acc.path,
-          name = acc.name,
-          path = acc.path,
-          videoCount = acc.videoCount,
-          totalSize = acc.totalSize,
-          totalDuration = acc.totalDuration,
-          lastModified = acc.lastModified,
-        )
-      }.sortedBy { it.name.lowercase(Locale.getDefault()) }
+      val result = foldersMap.values.map { it.toVideoFolder() }
+        .sortedBy { it.name.lowercase(Locale.getDefault()) }
 
       val directCounts = mutableMapOf<String, Int>()
       val recursiveCounts = mutableMapOf<String, Int>()
@@ -192,13 +211,14 @@ object MediaFileRepository {
       for ((folderPath, acc) in foldersMap) {
         directCounts[folderPath] = acc.videoCount
 
-        var current: File? = File(folderPath)
-        while (current != null) {
-          val p = current.absolutePath
-          recursiveCounts[p] = (recursiveCounts[p] ?: 0) + acc.videoCount
-          recursiveSizes[p] = (recursiveSizes[p] ?: 0L) + acc.totalSize
-          recursiveDurations[p] = (recursiveDurations[p] ?: 0L) + acc.totalDuration
-          current = current.parentFile
+        var currentPath = folderPath
+        while (currentPath.isNotEmpty()) {
+          recursiveCounts[currentPath] = (recursiveCounts[currentPath] ?: 0) + acc.videoCount
+          recursiveSizes[currentPath] = (recursiveSizes[currentPath] ?: 0L) + acc.totalSize
+          recursiveDurations[currentPath] = (recursiveDurations[currentPath] ?: 0L) + acc.totalDuration
+          val slash = currentPath.lastIndexOf('/')
+          if (slash <= 0) break
+          currentPath = currentPath.substring(0, slash)
         }
       }
 
@@ -207,7 +227,9 @@ object MediaFileRepository {
       cachedRecursiveCounts = recursiveCounts
       cachedRecursiveSizes = recursiveSizes
       cachedRecursiveDurations = recursiveDurations
-      cacheTimestamp = now
+      // Timestamp when the scan actually finished; a slow scan should not produce an
+      // immediately-expired cache entry.
+      cacheTimestamp = System.currentTimeMillis()
 
       result
     }
@@ -266,7 +288,8 @@ object MediaFileRepository {
   suspend fun getAllVideoFoldersFast(
     context: Context,
     onProgress: ((Int) -> Unit)? = null,
-  ): List<VideoFolder> = getAllVideoFolders(context)
+    propagateErrors: Boolean = false,
+  ): List<VideoFolder> = getAllVideoFolders(context, propagateErrors)
 
   suspend fun enrichVideoFolders(
     context: Context,
@@ -281,11 +304,14 @@ object MediaFileRepository {
   suspend fun getVideosInFolder(
     context: Context,
     bucketId: String,
+    propagateErrors: Boolean = false,
   ): List<Video> =
     withContext(Dispatchers.IO) {
       try {
-        VideoScanUtils.getVideosInFolder(context, bucketId)
+        VideoScanUtils.getVideosInFolder(context, bucketId, propagateErrors)
       } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        if (propagateErrors) throw e
         Log.e(TAG, "Error getting videos for folder $bucketId", e)
         emptyList()
       }
@@ -316,15 +342,25 @@ object MediaFileRepository {
     withContext(Dispatchers.IO) {
       try {
         val videos = VideoScanUtils.getAllVideos(context, propagateErrors)
-        val indexedBuckets = videos.mapTo(mutableSetOf()) { it.bucketId }
 
-        // Pick up folders that only exist in the external-volume scan or the filesystem fallback.
-        val missingFolderVideos =
-          getAllVideoFolders(context)
-            .filter { it.bucketId !in indexedBuckets }
-            .flatMap { folder -> VideoScanUtils.getVideosInFolder(context, folder.bucketId) }
-        (videos + missingFolderVideos).distinctBy { it.path }
+        // Pick up folders that only exist on external volumes. On the common
+        // primary-storage-only device this does not touch MediaStore or the filesystem a
+        // second time: the entire all-videos screen is one cursor pass.
+        val externalFolders = mutableMapOf<String, FolderAccumulator>()
+        scanExternalVolumesInto(context, externalFolders)
+        val result = if (externalFolders.isEmpty()) {
+          videos
+        } else {
+          val indexedBuckets = videos.mapTo(mutableSetOf()) { it.bucketId }
+          val missingFolderVideos = externalFolders.values
+            .filter { it.path !in indexedBuckets }
+            .flatMap { folder -> VideoScanUtils.getVideosInFolder(context, folder.path) }
+          if (missingFolderVideos.isEmpty()) videos else (videos + missingFolderVideos).distinctBy { it.path }
+        }
+
+        result
       } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
         Log.e(TAG, "Error getting all videos", e)
         if (propagateErrors) throw e
         emptyList()
